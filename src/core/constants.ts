@@ -14,6 +14,7 @@ export const LR_SHARE_CAPS_BY_DAYS: Record<number, number> = {
   4: 0.40,
   5: 0.33,
   6: 0.30,
+  7: 0.26,
 };
 
 export const AI_STYLE_QUICK_TAGS = [

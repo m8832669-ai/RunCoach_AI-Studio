@@ -420,7 +420,7 @@ export function getIntensityParams(intensity: IntensityLevel | string): Intensit
     return {
       label: 'Easy',
       slope: 1.05,
-      deloadCycle: 3,
+      deloadCycle: 4,
       durScale: 0.88,
       lrStep: 1.4,
       longCapMinFM: 145,

@@ -5,6 +5,8 @@ import { addDays } from '../core/dates';
 import { getPlanPaceSet } from '../core/runnerProfile';
 import {
   buildTrainingPlan,
+  calcStepsExactKm,
+  calcStepsExactMin,
   getWorkoutHighIntensityMin,
   getWorkoutQualityWorkMin,
   rebuildFutureKeepingCompleted,
@@ -207,4 +209,63 @@ test('rebuildFutureKeepingCompleted handles extending plan and moving B-race wit
   assert.equal(st.weeks[0].workouts.some((x) => x.title === 'KEEP_DONE'), true);
 });
 
+test('easy_strides matches step km/min, recovery stays <= 45m, and 7-day LR share stays capped', () => {
+  const st = makeBaseState('FM', 16, ['週一', '週二', '週三', '週四', '週五', '週六', '週日'], 'intense');
+  st.initMileage = '70';
+  st.initLongRun = '22';
+  st.paces = { z2: '7:05', t: '5:45', v: '5:12', source: 'test' };
+  const paces = getPlanPaceSet(st, '2026-12-21');
+  const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' });
+  for (const w of weeks) {
+    for (const wo of w.workouts) {
+      if (wo.role === 'easy_strides' && wo.steps?.length) {
+        const sKm = calcStepsExactKm(wo.steps, paces.easySec);
+        const sMin = calcStepsExactMin(wo.steps, paces.easySec);
+        assert.ok(Math.abs(sKm - wo.distKm) <= 0.2, `easy_strides km mismatch: ${wo.distKm} vs ${sKm}`);
+        assert.ok(Math.abs(sMin - wo.durationMin) <= 1, `easy_strides min mismatch: ${wo.durationMin} vs ${sMin}`);
+      }
+      if (wo.role === 'recovery') {
+        assert.ok(wo.durationMin <= 45, `recovery bloated: ${wo.durationMin}m`);
+      }
+      if (w.phaseKey !== 'race' && w.phaseKey !== 'taper' && wo.type === 'long') {
+        assert.ok(wo.distKm / w.plannedKm <= 0.28, `7-day LR share too high: ${((wo.distKm / w.plannedKm) * 100).toFixed(1)}%`);
+      }
+    }
+  }
+});
 
+test('dynamic taper uses 2 weeks for <70k FM peak and 3 monotonic weeks for >=70k FM peak', () => {
+  const lowSt = makeBaseState('FM', 16, ['週一', '週二', '週四', '週五', '週日'], 'intense');
+  lowSt.initMileage = '45';
+  lowSt.initLongRun = '16';
+  lowSt.paces = { z2: '7:05', t: '5:45', v: '5:12', source: 'test' };
+  const lowWeeks = buildTrainingPlan(lowSt, { isFreshCreate: false, todayIso: '2026-12-21' });
+  assert.equal(lowWeeks.filter((w) => w.phaseKey === 'taper').length, 1);
+
+  const highSt = makeBaseState('FM', 16, ['週一', '週二', '週四', '週五', '週日'], 'intense');
+  highSt.initMileage = '72';
+  highSt.initLongRun = '24';
+  highSt.paces = { z2: '5:30', t: '4:35', v: '4:08', source: 'test' };
+  const highWeeks = buildTrainingPlan(highSt, { isFreshCreate: false, todayIso: '2026-12-21' });
+  const highTapers = highWeeks.filter((w) => w.phaseKey === 'taper');
+  assert.equal(highTapers.length, 2);
+  assert.ok(highTapers[1].plannedKm <= highTapers[0].plannedKm, '3-week taper must be monotonic');
+});
+
+test('42.2km B-race taper stays monotonic and rebuild preserves selected future week index', () => {
+  const st = makeBaseState('FM', 12, ['週一', '週二', '週四', '週五', '週日'], 'balanced');
+  st.initMileage = '55';
+  st.initLongRun = '20';
+  st.bRace = '42k B';
+  st.bRaceDate = addDays('2026-12-21', 8 * 7 + 6);
+  st.bRaceDist = '42.2';
+  st.weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' });
+  const tapers = st.weeks.filter((w) => w.phaseKey === 'taper');
+  for (let i = 1; i < tapers.length; i++) {
+    assert.ok(tapers[i].plannedKm <= tapers[i - 1].plannedKm, `taper rebounded: ${tapers[i - 1].plannedKm} -> ${tapers[i].plannedKm}`);
+  }
+
+  st.selectedWeekIdx = 6;
+  rebuildFutureKeepingCompleted(st, { todayIso: '2026-12-22' });
+  assert.equal(st.selectedWeekIdx, 6);
+});
