@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyWeeklyCoachSettlement, clampCoachCalibration } from '../core/calibration';
 import { addDays } from '../core/dates';
+import { getPlanPaceSet } from '../core/runnerProfile';
 import {
   buildTrainingPlan,
+  getWorkoutHighIntensityMin,
   getWorkoutQualityWorkMin,
   rebuildFutureKeepingCompleted,
   recomputeWeekLedgers,
@@ -43,9 +45,13 @@ test('buildTrainingPlan respects triple long run caps and 80/20 Z3+ <= 25%', () 
             assert.ok(lr.durationMin <= 166, `LR too long: ${lr.durationMin}m`);
             assert.ok(lr.distKm <= (raceType === 'FM' ? 35.1 : 22.1), `LR too far: ${lr.distKm}km`);
           }
+          const paces = getPlanPaceSet(st, '2026-12-24');
           const totMin = w.workouts.reduce((s, x) => s + x.durationMin, 0) || 1;
           const qMin = w.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
-          assert.ok(qMin / totMin <= 0.255, `Z3+ too high (${((qMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
+          const hiMin = w.workouts.reduce((s, x) => s + getWorkoutHighIntensityMin(x, paces), 0);
+          const maxTotal = w.workouts.length <= 3 ? 0.325 : 0.255;
+          assert.ok(hiMin / totMin <= 0.205, `T/VO2 too high (${((hiMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
+          assert.ok(qMin / totMin <= maxTotal, `Total Q too high (${((qMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
         }
       }
     }
@@ -144,20 +150,26 @@ test('refreshPlanMetadata repairs legacy/cloud-restored plans without touching w
   assert.match(st.planCapacityWarning, /(週量上限提醒|時間預算提醒)/);
 });
 
-test('2-day and 3-day intense plans stay within 80/20 guardrail and format step km cleanly', () => {
+test('2-day and 3-day intense plans enforce T/VO2 <= 20% and pyramidal total Q <= 32% with clean step km', () => {
   for (const days of [
     ['週二', '週六'],
     ['週二', '週四', '週六'],
   ]) {
     const st = makeBaseState('FM', 6, days, 'intense');
+    const paces = getPlanPaceSet(st, '2026-12-21');
     const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' });
     for (const w of weeks) {
       if (w.phaseKey === 'race' || w.hasBRace) continue;
       const totMin = w.workouts.reduce((s, x) => s + x.durationMin, 0) || 1;
       const qMin = w.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
+      const hiMin = w.workouts.reduce((s, x) => s + getWorkoutHighIntensityMin(x, paces), 0);
       assert.ok(
-        qMin / totMin <= 0.255,
-        `Z3+ leak (${((qMin / totMin) * 100).toFixed(1)}%) on ${days.length}d W${w.weekNum}`
+        hiMin / totMin <= 0.205,
+        `T/VO2 leak (${((hiMin / totMin) * 100).toFixed(1)}%) on ${days.length}d W${w.weekNum}`
+      );
+      assert.ok(
+        qMin / totMin <= 0.325,
+        `Total Q leak (${((qMin / totMin) * 100).toFixed(1)}%) on ${days.length}d W${w.weekNum}`
       );
       for (const wo of w.workouts) {
         for (const step of wo.steps || []) {

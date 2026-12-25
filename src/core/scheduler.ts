@@ -634,6 +634,43 @@ export function getWorkoutQualityWorkMin(wo: Partial<WorkoutItem> | null | undef
   return 0;
 }
 
+/** 計算單堂課表中真正高強度（閾值 T / VO2max，paceSec <= tSec + 3）的作業分鐘數，不含 MP / Sub-T */
+export function getWorkoutHighIntensityMin(
+  wo: Partial<WorkoutItem> | null | undefined,
+  paces: Pick<PlanPaceSet, 'tSec'>
+): number {
+  if (!wo || wo.type === 'easy' || wo.type === 'race') return 0;
+  const hiCeil = paces.tSec + 3;
+  const parseMin = (s: string | undefined, pSec: number): number => {
+    if (!s) return 0;
+    const mMin = /(\d+(?:\.\d+)?)\s*分鐘/.exec(s);
+    if (mMin) return parseFloat(mMin[1]);
+    const mSec = /(\d+(?:\.\d+)?)\s*秒/.exec(s);
+    if (mSec) return parseFloat(mSec[1]) / 60;
+    const mKm = /([\d.]+)\s*km/i.exec(s);
+    if (mKm) return (parseFloat(mKm[1]) * pSec) / 60;
+    const mM = /(\d+)\s*m\b/i.exec(s);
+    if (mM) return ((parseFloat(mM[1]) / 1000) * pSec) / 60;
+    return 0;
+  };
+  if (Array.isArray(wo.steps) && wo.steps.length) {
+    let hi = 0;
+    for (const st of wo.steps) {
+      if (st.kind === 'warmup' || st.kind === 'cooldown' || st.kind === 'strides') continue;
+      const p = st.paceSec || wo.paceSec || 999;
+      if (p > hiCeil) continue;
+      if (st.repeat) {
+        hi += st.repeat * parseMin(st.workDur, p);
+      } else {
+        hi += parseMin(st.duration || st.label, p);
+      }
+    }
+    return Math.round(hi);
+  }
+  if ((wo.paceSec || 999) <= hiCeil) return getWorkoutQualityWorkMin(wo);
+  return 0;
+}
+
 export function getBRaceLockDays(bRaceDist: string | number | undefined): number {
   const d = Number(bRaceDist) || 21.1;
   if (d <= 10.5) return 4;
@@ -671,13 +708,23 @@ export function recomputeWeekLedgers(w: TrainingWeek, raceType: RaceType = 'FM')
 
 export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanPaceSet) {
   if (!Array.isArray(workouts) || workouts.length < 2) return;
-  const calcZ3Pct = () => {
+  const isLowFreq = workouts.length <= 3;
+  // 科學分層上限：
+  // 1. 真正高強度（T / VO2max）：無論每週跑幾天，一律嚴格 ≤ 20%
+  // 2. 總品質時間（含 MP / Sub-T 中強度）：4+ 天/週維持 ≤ 25%（80/20）；2–3 天/週採金字塔型彈性放寬至 ≤ 32%
+  const hiLimit = 0.2;
+  const hiTarget = 0.19;
+  const totalLimit = isLowFreq ? 0.32 : 0.248;
+  const totalTarget = isLowFreq ? 0.3 : 0.24;
+
+  const calcStats = () => {
     const totMin = workouts.reduce((s, x) => s + (x.durationMin || 0), 0) || 1;
     const qMin = workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
-    return { qMin, totMin, pct: qMin / totMin };
+    const hiMin = workouts.reduce((s, x) => s + getWorkoutHighIntensityMin(x, paces), 0);
+    return { qMin, hiMin, totMin, pct: qMin / totMin, hiPct: hiMin / totMin };
   };
-  let cur = calcZ3Pct();
-  if (cur.pct <= 0.248) return;
+  let cur = calcStats();
+  if (cur.pct <= totalLimit && cur.hiPct <= hiLimit) return;
 
   const trimQualityWorkInWo = (wo: WorkoutItem, targetQ: number, minBlockMin: number): boolean => {
     const oldQ = getWorkoutQualityWorkMin(wo);
@@ -746,46 +793,64 @@ export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanP
     return adjusted;
   };
 
-  // Iterative pass: trim secondary/primary quality workouts first, then long-run quality blocks if still over 24.8%
+  // Iterative pass:
+  // Phase 1: strictly cap true high-intensity (T/VO2max) <= 20% for all frequencies
+  // Phase 2: cap total quality incl. MP/Sub-T <= 25% (4+ days/wk) or <= 32% (2-3 days/wk pyramidal)
   for (let iter = 0; iter < 6; iter++) {
-    cur = calcZ3Pct();
-    if (cur.pct <= 0.248) break;
+    cur = calcStats();
+    if (cur.hiPct <= hiLimit && cur.pct <= totalLimit) break;
     let changedAny = false;
 
-    const qList = workouts
-      .filter((x) => x.type === 'quality' && getWorkoutQualityWorkMin(x) > 0)
-      .sort((a, b) => (a.priorityLabel === '次品質' ? -1 : 1));
-    for (const qWo of qList) {
-      cur = calcZ3Pct();
-      if (cur.pct <= 0.245) break;
-      const oldQ = getWorkoutQualityWorkMin(qWo);
-      // Account for numerator & denominator both shrinking when trimming qWo: solve (q - d)/(t - d) <= 0.24
-      const exactCut = Math.ceil((cur.qMin - 0.24 * cur.totMin) / 0.76);
-      if (exactCut <= 0) break;
-      const targetQ = Math.max(8, oldQ - exactCut);
-      if (trimQualityWorkInWo(qWo, targetQ, 4)) changedAny = true;
+    if (cur.hiPct > hiLimit) {
+      const hiList = workouts
+        .filter((x) => getWorkoutHighIntensityMin(x, paces) > 0)
+        .sort((a, b) => (a.priorityLabel === '次品質' ? -1 : 1));
+      for (const wo of hiList) {
+        cur = calcStats();
+        if (cur.hiPct <= hiTarget) break;
+        const oldQ = getWorkoutQualityWorkMin(wo);
+        const exactCut = Math.ceil((cur.hiMin - hiTarget * cur.totMin) / (1 - hiTarget));
+        if (exactCut <= 0) break;
+        const targetQ = Math.max(8, oldQ - exactCut);
+        if (trimQualityWorkInWo(wo, targetQ, 4)) changedAny = true;
+      }
     }
 
-    cur = calcZ3Pct();
-    if (cur.pct > 0.248) {
+    cur = calcStats();
+    if (cur.pct > totalLimit) {
+      const qList = workouts
+        .filter((x) => x.type === 'quality' && getWorkoutQualityWorkMin(x) > 0)
+        .sort((a, b) => (a.priorityLabel === '次品質' ? -1 : 1));
+      for (const qWo of qList) {
+        cur = calcStats();
+        if (cur.pct <= totalTarget) break;
+        const oldQ = getWorkoutQualityWorkMin(qWo);
+        const exactCut = Math.ceil((cur.qMin - totalTarget * cur.totMin) / (1 - totalTarget));
+        if (exactCut <= 0) break;
+        const targetQ = Math.max(8, oldQ - exactCut);
+        if (trimQualityWorkInWo(qWo, targetQ, 4)) changedAny = true;
+      }
+    }
+
+    cur = calcStats();
+    if (cur.pct > totalLimit) {
       const lrList = workouts.filter((x) => x.type === 'long' && getWorkoutQualityWorkMin(x) > 0);
       for (const lrWo of lrList) {
-        cur = calcZ3Pct();
-        if (cur.pct <= 0.245) break;
+        cur = calcStats();
+        if (cur.pct <= totalTarget) break;
         const oldQ = getWorkoutQualityWorkMin(lrWo);
-        const exactCut = Math.ceil((cur.qMin - 0.24 * cur.totMin) / 0.76);
+        const exactCut = Math.ceil((cur.qMin - totalTarget * cur.totMin) / (1 - totalTarget));
         if (exactCut <= 0) break;
         const targetQ = Math.max(8, oldQ - exactCut);
         const trimmed = trimQualityWorkInWo(lrWo, targetQ, 4);
         if (trimmed) {
           changedAny = true;
         } else if (workouts.length <= 2 && lrWo.steps) {
-          // On 2-day plans where trimming still cannot fit 80/20, convert the long-run fast block to aerobic easy pace
           const easyDurKm = lrWo.distKm;
           lrWo.title = '核心長跑：純有氧穩態';
           lrWo.paceSec = paces.easySec;
           lrWo.qualityWorkMin = 0;
-          lrWo.steps = [{ kind: 'main', duration: `${easyDurKm.toFixed(1)} km`, paceSec: paces.easySec, note: '穩定心率不漂移（維持 80/20 強度紀律）' }];
+          lrWo.steps = [{ kind: 'main', duration: `${easyDurKm.toFixed(1)} km`, paceSec: paces.easySec, note: '穩定心率不漂移（控制週強度比例，避免低頻率過載）' }];
           lrWo.distKm = calcStepsExactKm(lrWo.steps, paces.easySec);
           lrWo.durationMin = calcStepsExactMin(lrWo.steps, paces.easySec);
           changedAny = true;
