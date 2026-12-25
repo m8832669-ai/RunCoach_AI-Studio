@@ -120,12 +120,21 @@ export function TelemetryChart({ tele, isTm }: { tele: ActivityTelemetry; isTm: 
 
       {/* Segment breakdown */}
       <div className="space-y-2">
-        {tele.segments.map((s, idx) => (
-          <div key={`${s.label}_${idx}`} className="rounded-xl border border-white/10 bg-[#171e29] p-3">
+        {tele.segments.map((s, idx) => {
+          const leftCls =
+            s.kind === 'work'
+              ? 'border-l-[#f43f5e]'
+              : s.kind === 'recovery'
+                ? 'border-l-[#14b8a6]'
+                : s.kind === 'cooldown'
+                  ? 'border-l-[#3b82f6]'
+                  : 'border-l-[#64748b]';
+          return (
+          <div key={`${s.label}_${idx}`} className={`rounded-[12px] border border-white/8 border-l-4 ${leftCls} bg-[#171e29] px-3 py-2.5`}>
             <div className="flex items-center justify-between gap-2 mb-1.5">
-              <strong className="text-xs font-extrabold text-slate-100">{s.label}</strong>
+              <strong className="text-[13px] font-extrabold text-[#f3f6fb]">{s.label}</strong>
               {s.hrDeltaText ? (
-                <span className="text-[11px] font-bold text-slate-300 tabular-nums">{s.hrDeltaText}</span>
+                <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-white/8 text-[#f3f6fb] tabular-nums">{s.hrDeltaText}</span>
               ) : null}
             </div>
             <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-400 tabular-nums">
@@ -141,7 +150,8 @@ export function TelemetryChart({ tele, isTm }: { tele: ActivityTelemetry; isTm: 
               {!tele.isIndoor && s.avgVoCm != null ? <span>VO <strong className="text-slate-100">{s.avgVoCm} cm</strong></span> : null}
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

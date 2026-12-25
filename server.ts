@@ -157,6 +157,19 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed) return next();
+        const patched = transformed.code.replace(
+          'transport.connect(createHMRHandler(handleMessage));',
+          '/* HMR WebSocket disabled in middleware mode */'
+        );
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
+    });
     app.use(vite.middlewares);
   }
 

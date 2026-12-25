@@ -6,6 +6,7 @@ import {
   Link2,
   MapPin,
   MoreVertical,
+  RefreshCw,
   Search,
   Sparkles,
   ThumbsDown,
@@ -26,7 +27,7 @@ import { buildPreRunContextText, buildPostRunContextText } from '../../ai/prompt
 import { callGemini } from '../../services/gemini';
 import {
   fetchDeepActivityTelemetry,
-  fetchRecentRunsForLinking,
+  fetchRecentRunsForLinkingDetailed,
   silentSyncDayFromIntervals,
 } from '../../services/intervals';
 import {
@@ -36,7 +37,7 @@ import {
   searchCitiesOpenMeteo,
   type CityCandidate,
 } from '../../services/weather';
-import { saveToActivityArchive } from '../../services/storage';
+import { resolveWorkoutWithArchive, saveToActivityArchive } from '../../services/storage';
 import { recomputeWeekLedgers } from '../../core/scheduler';
 import { ModalShell, WorkoutBadge } from '../shared/Primitives';
 import { TelemetryChart } from '../shared/TelemetryChart';
@@ -68,28 +69,33 @@ export function WorkoutDetailModal() {
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkLoading, setLinkLoading] = useState(false);
   const [linkCandidates, setLinkCandidates] = useState<RunActivity[]>([]);
+  const [linkFromCache, setLinkFromCache] = useState(false);
+  const [linkCacheReason, setLinkCacheReason] = useState('');
 
   const [teleLoading, setTeleLoading] = useState(false);
   const [aiPreLoading, setAiPreLoading] = useState(false);
   const [aiPostLoading, setAiPostLoading] = useState(false);
+  const [sleepRefreshing, setSleepRefreshing] = useState(false);
   const [manualSleepInput, setManualSleepInput] = useState('');
   const [postNoteDraft, setPostNoteDraft] = useState('');
   const [showStyleBox, setShowStyleBox] = useState<'pre' | 'post' | null>(null);
+  const [calibTags, setCalibTags] = useState<string[]>([]);
+  const [calibNote, setCalibNote] = useState('');
 
   const isReadOnly = Boolean(activeWorkoutRef?.readOnlyPast);
   const targetObj = useMemo(() => {
     if (!activeWorkoutRef) return null;
-    if (activeWorkoutRef.readOnlyPast) {
-      const { planIdx, wIdx, woIdx } = activeWorkoutRef.readOnlyPast;
-      return state.pastPlans?.[planIdx]?.weeks?.[wIdx]?.workouts?.[woIdx] || null;
-    }
-    return state.weeks?.[activeWorkoutRef.wIdx]?.workouts?.[activeWorkoutRef.woIdx] || null;
-  }, [activeWorkoutRef, state.pastPlans, state.weeks]);
+    const raw = activeWorkoutRef.readOnlyPast
+      ? state.pastPlans?.[activeWorkoutRef.readOnlyPast.planIdx]?.weeks?.[activeWorkoutRef.readOnlyPast.wIdx]?.workouts?.[activeWorkoutRef.readOnlyPast.woIdx] || null
+      : state.weeks?.[activeWorkoutRef.wIdx]?.workouts?.[activeWorkoutRef.woIdx] || null;
+    return raw ? resolveWorkoutWithArchive(state, raw) : null;
+  }, [activeWorkoutRef, state]);
 
   const wIdx = activeWorkoutRef?.wIdx ?? 0;
   const woIdx = activeWorkoutRef?.woIdx ?? 0;
   const workoutKey = targetObj ? `${isReadOnly ? 'p' : 'c'}_${wIdx}_${woIdx}_${targetObj.id}_${targetObj.date}` : '';
   const isToday = targetObj?.date === todayStr();
+  const isFutureDate = Boolean(targetObj?.date && targetObj.date > todayStr());
   const isTm = Boolean(targetObj?.treadmillMode);
   const isDone = Boolean(targetObj?.completed || targetObj?.realActivity);
   const freshSleep = getTodayFreshSleep(state.wellness);
@@ -258,16 +264,22 @@ export function WorkoutDetailModal() {
     }
   };
 
-  const handleOpenLinkActivity = async () => {
-    setMenuOpen(false);
-    setLinkOpen(true);
+  const loadLinkCandidates = async () => {
     setLinkLoading(true);
     try {
-      const list = await fetchRecentRunsForLinking(state, 21, targetObj.realActivity?.id);
-      setLinkCandidates(list);
+      const res = await fetchRecentRunsForLinkingDetailed(state, 14, targetObj.realActivity?.id);
+      setLinkCandidates(res.list);
+      setLinkFromCache(res.fromCache);
+      setLinkCacheReason(res.reason);
     } finally {
       setLinkLoading(false);
     }
+  };
+
+  const handleOpenLinkActivity = async () => {
+    setMenuOpen(false);
+    setLinkOpen(true);
+    await loadLinkCandidates();
   };
 
   const handleLinkRun = async (run: RunActivity) => {
@@ -277,15 +289,21 @@ export function WorkoutDetailModal() {
         const wk = d.weeks?.[wIdx];
         const wo = wk?.workouts?.[woIdx];
         if (!wk || !wo) return;
-        wo.realActivity = run;
+        const wasCompleted = Boolean(wo.completed);
+        wo.realActivity = { ...run };
         wo.completed = true;
+        delete wo.aiPostCache;
+        if (!wasCompleted) {
+          const sh = findMatchingShoe(d.shoes || [], wo);
+          if (sh && run.distKm) sh.km = +((Number(sh.km) || 0) + run.distKm).toFixed(1);
+        }
         saveToActivityArchive(d, wo);
         recomputeWeekLedgers(wk, d.raceType);
       },
       { markCloudDirty: true }
     );
     setLinkOpen(false);
-    showToast(`已關聯 ${run.date} · ${run.distKm} km`);
+    showToast('已連結活動！解析分段後可輸入體感並產生分析');
     if (run.id && state.icuId && state.icuKey) {
       setTeleLoading(true);
       const tele = await fetchDeepActivityTelemetry(state, run.id, run, targetObj);
@@ -312,13 +330,51 @@ export function WorkoutDetailModal() {
         const wk = d.weeks?.[wIdx];
         const wo = wk?.workouts?.[woIdx];
         if (!wk || !wo) return;
+        const prevDist = wo.realActivity?.distKm || wo.distKm;
+        if (wo.completed) {
+          const sh = findMatchingShoe(d.shoes || [], wo);
+          if (sh && prevDist) sh.km = Math.max(0, +((Number(sh.km) || 0) - prevDist).toFixed(1));
+        }
         delete wo.realActivity;
+        delete wo.aiPostCache;
+        wo.completed = false;
         recomputeWeekLedgers(wk, d.raceType);
       },
       { markCloudDirty: true }
     );
     setLinkOpen(false);
-    showToast('已解除實跑紀錄關聯');
+    showToast('已解除活動連結');
+  };
+
+  const handleForceRefreshSleep = async () => {
+    if (!state.icuId || !state.icuKey) {
+      showToast('請先連線 Intervals.icu 帳號');
+      return;
+    }
+    setSleepRefreshing(true);
+    try {
+      const today = todayStr();
+      const res = await silentSyncDayFromIntervals(state, today);
+      if (res.wellness && (res.wellness.sleepHrs != null || res.wellness.sleepScore != null)) {
+        updateState((d) => {
+          if (res.wellness?.sleepHrs != null) {
+            d.wellness.sleepHrs = res.wellness.sleepHrs;
+            d.wellness.updatedDates.sleep = today;
+          }
+          if (res.wellness?.sleepScore != null) {
+            d.wellness.sleepScore = res.wellness.sleepScore;
+            d.wellness.updatedDates.sleepScoreDate = today;
+          }
+          const wo = d.weeks?.[wIdx]?.workouts?.[woIdx];
+          if (wo) delete wo.aiPreCache;
+        });
+        showToast('已抓取到今日最新睡眠數據！');
+      } else {
+        showToast('Intervals.icu 今日尚無睡眠紀錄（請先開啟 HealthFit 同步）');
+      }
+    } finally {
+      setSleepRefreshing(false);
+    }
   };
 
   const handleSaveManualSleep = () => {
@@ -332,6 +388,8 @@ export function WorkoutDetailModal() {
         d.wellness.sleepHrs = +num.toFixed(1);
         d.wellness.updatedDates.sleepManualDate = todayStr();
         d.wellness.updatedDates.sleep = todayStr();
+        const wo = d.weeks?.[wIdx]?.workouts?.[woIdx];
+        if (wo) delete wo.aiPreCache;
       },
       { markCloudDirty: true }
     );
@@ -406,17 +464,41 @@ export function WorkoutDetailModal() {
     }
   };
 
-  const handleStyleTag = (tag: string) => {
+  const handleToggleCalibTag = (tag: string) => {
+    setCalibTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
+  };
+
+  const handleApplyCalibration = async (which: 'pre' | 'post') => {
+    const note = calibNote.trim();
+    if (!calibTags.length && !note) {
+      showToast('請至少選一個標籤或輸入一句調整建議');
+      return;
+    }
     updateState(
       (d) => {
-        if (!d.aiStylePrefs.tags.includes(tag)) {
-          d.aiStylePrefs.tags = [...d.aiStylePrefs.tags, tag].slice(-6);
+        const nextTags = [...d.aiStylePrefs.tags];
+        calibTags.forEach((t) => {
+          if (!nextTags.includes(t)) nextTags.push(t);
+        });
+        d.aiStylePrefs.tags = nextTags.slice(-8);
+        if (note) {
+          d.aiStylePrefs.notes = [...d.aiStylePrefs.notes, note].slice(-5);
+        }
+        const wo = d.weeks?.[wIdx]?.workouts?.[woIdx];
+        if (wo) {
+          wo.fb = 'calibrated';
+          if (which === 'post') delete wo.aiPostCache;
+          else delete wo.aiPreCache;
         }
       },
       { markCloudDirty: true }
     );
-    showToast(`已記住教練風格偏好：${tag}`);
+    setCalibTags([]);
+    setCalibNote('');
     setShowStyleBox(null);
+    showToast('已記憶教練風格偏好，正在重新撰寫...');
+    if (which === 'post') await handleRunPostAI();
+    else await handleRunPreAI();
   };
 
   const handleFeedbackThumb = (which: 'pre' | 'post', dir: 'up' | 'down') => {
@@ -425,8 +507,10 @@ export function WorkoutDetailModal() {
         const wo = d.weeks?.[wIdx]?.workouts?.[woIdx];
         if (wo) wo.fb = 'up';
       });
-      showToast('感謝回饋，會繼續維持此講評風格');
+      showToast('👍 已記錄，AI 教練會維持這個講評風格');
     } else {
+      setCalibTags([]);
+      setCalibNote('');
       setShowStyleBox(which);
     }
   };
@@ -435,7 +519,7 @@ export function WorkoutDetailModal() {
     <ModalShell
       title={`${targetObj.date.slice(5)} · ${targetObj.day}`}
       onClose={closeWorkout}
-      maxWidthClass="max-w-2xl"
+      maxWidthClass="max-w-[480px]"
       rightSlot={
         !isReadOnly ? (
           <div className="relative">
@@ -443,26 +527,44 @@ export function WorkoutDetailModal() {
               type="button"
               onClick={() => setMenuOpen((o) => !o)}
               aria-label="課表選單"
-              className="w-11 h-11 rounded-full bg-[#171e29] border border-white/12 flex items-center justify-center text-slate-200 hover:bg-[#1f2836]"
+              className="w-[46px] h-[46px] rounded-full bg-[#171e29] border border-white/16 flex items-center justify-center text-[#f3f6fb] hover:bg-[#1f2836] active:scale-95 transition"
             >
-              <MoreVertical className="w-4 h-4" />
+              <MoreVertical className="w-5 h-5" />
             </button>
             {menuOpen ? (
-              <div className="absolute right-0 top-12 z-30 w-52 rounded-2xl border border-white/15 bg-[#171e29] shadow-2xl overflow-hidden">
+              <div className="absolute right-0 top-[54px] z-40 min-w-[218px] rounded-[16px] border border-white/16 bg-[rgba(24,31,43,0.98)] backdrop-blur-[18px] p-[6px] shadow-[0_18px_44px_rgba(0,0,0,0.72)]">
                 <button
                   type="button"
                   onClick={handleToggleTreadmill}
-                  className="w-full px-4 py-3 text-left text-sm font-bold text-slate-100 hover:bg-white/8 flex items-center gap-2.5"
+                  className="w-full px-3 py-[11px] rounded-[11px] text-left text-[13.5px] font-bold text-[#f3f6fb] hover:bg-white/8 flex items-center justify-between gap-2.5"
                 >
-                  <Compass className="w-4 h-4 text-sky-400" />
-                  {isTm ? '切回戶外路跑' : '改為跑步機 (1%)'}
+                  <span className="inline-flex items-center gap-2">
+                    <Compass className="w-4 h-4 text-[#38bdf8]" />
+                    {isTm ? '切回戶外路跑' : '跑步機模式 (1%)'}
+                  </span>
+                  <span className={`text-[10.5px] font-extrabold px-2 py-[2px] rounded-full ${isTm ? 'bg-[rgba(34,197,94,0.14)] text-[#22c55e]' : 'bg-white/10 text-[#8b96a8]'}`}>
+                    {isTm ? 'ON' : 'OFF'}
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={handleOpenLinkActivity}
-                  className="w-full px-4 py-3 text-left text-sm font-bold text-slate-100 hover:bg-white/8 flex items-center gap-2.5 border-t border-white/8"
+                  className="w-full px-3 py-[11px] rounded-[11px] text-left text-[13.5px] font-bold text-[#f3f6fb] hover:bg-white/8 flex items-center gap-2"
                 >
-                  <Link2 className="w-4 h-4 text-emerald-400" /> 關聯實跑紀錄
+                  <Link2 className="w-4 h-4 text-[#22c55e]" />
+                  {targetObj.realActivity ? '更換／解除連結活動' : '連結 Intervals.icu 活動'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isFutureDate}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    toggleCompleteWorkout(wIdx, woIdx);
+                  }}
+                  className="w-full px-3 py-[11px] rounded-[11px] text-left text-[13.5px] font-bold text-[#f3f6fb] hover:bg-white/8 disabled:opacity-40 flex items-center gap-2"
+                >
+                  <Check className="w-4 h-4 text-[#f59e0b]" />
+                  {targetObj.completed ? '取消手動完成' : '手動標記完成'}
                 </button>
                 <button
                   type="button"
@@ -470,10 +572,10 @@ export function WorkoutDetailModal() {
                     setMenuOpen(false);
                     void deleteWorkout(wIdx, woIdx);
                   }}
-                  className="w-full px-4 py-3 text-left text-sm font-bold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2.5 border-t border-white/8"
+                  className="w-full px-3 py-3 mt-1 border-t border-white/8 text-left text-[13.5px] font-bold text-[#fda4af] hover:bg-rose-500/15 rounded-b-[11px] flex items-center gap-2"
                 >
                   <Trash2 className="w-4 h-4" />
-                  {targetObj.type === 'b-race' ? '取消 B 級賽事' : '改為休跑日'}
+                  {targetObj.type === 'b-race' ? '取消 B 級賽事' : '刪除這堂課表'}
                 </button>
               </div>
             ) : null}
@@ -482,88 +584,118 @@ export function WorkoutDetailModal() {
       }
     >
       <div className="space-y-4">
-        {/* Hero Card */}
-        <div
-          className={`rounded-2xl border p-5 ${
-            targetObj.type === 'race'
-              ? 'border-amber-400/60 bg-gradient-to-br from-amber-500/16 via-[#11161e] to-[#11161e]'
-              : targetObj.type === 'b-race'
-                ? 'border-sky-400/60 bg-gradient-to-br from-sky-500/15 via-[#11161e] to-[#11161e]'
-                : targetObj.featured
-                  ? 'border-emerald-500/60 bg-gradient-to-br from-emerald-500/16 via-[#11161e] to-[#11161e]'
-                  : 'border-white/12 bg-[#11161e]'
-          }`}
-        >
-          <div className="flex items-start justify-between gap-3 mb-3">
-            <div className="flex items-center gap-3">
-              <WorkoutBadge type={targetObj.type} completed={isDone} />
-              <div>
-                <h3 className="text-xl font-black text-slate-50 leading-snug">{targetObj.title}</h3>
-                <div className="flex flex-wrap items-center gap-2 mt-1 text-xs text-slate-400">
-                  {targetObj.priorityLabel ? (
-                    <span className="font-bold text-emerald-400">{targetObj.priorityLabel}</span>
-                  ) : null}
-                  {isTm ? <span className="font-bold text-sky-300">跑步機模式 · 1% 坡</span> : null}
-                  {isReadOnly ? <span className="font-bold text-amber-300">歷史存檔（唯讀）</span> : null}
-                </div>
+        {/* Kotcha-style Hero Header */}
+        <div className="px-0.5 pt-1 pb-1">
+          <div className="flex items-start justify-between gap-3 mb-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-extrabold tracking-[0.5px]">
+                {targetObj.priorityLabel ? (
+                  <span className={targetObj.type === 'b-race' ? 'text-[#38bdf8]' : targetObj.type === 'race' ? 'text-[#eab308]' : 'text-[#22c55e]'}>
+                    {targetObj.priorityLabel}
+                  </span>
+                ) : null}
+                {isTm ? (
+                  <span className="inline-flex items-center px-2 py-[2px] rounded-full bg-[rgba(56,189,248,0.14)] border border-[rgba(56,189,248,0.38)] text-[#7dd3fc] text-[10.5px]">
+                    跑步機 1% 坡
+                  </span>
+                ) : null}
+                {isReadOnly ? <span className="text-[#f59e0b]">歷史存檔（唯讀）</span> : null}
               </div>
+              <h3 className="text-[24px] font-black text-[#f3f6fb] leading-[1.2] mt-1">{targetObj.title}</h3>
             </div>
+            <WorkoutBadge type={targetObj.type} completed={isDone} raceType={state.raceType} />
           </div>
 
-          {targetObj.lead ? <p className="text-sm text-slate-300 leading-relaxed mb-4">{targetObj.lead}</p> : null}
-
-          <div className="grid grid-cols-3 gap-3 rounded-xl bg-black/25 border border-white/8 p-3 tabular-nums">
+          <div className="flex items-center gap-[18px] my-[10px] tabular-nums">
             <div>
-              <div className="text-[11px] text-slate-400">目標距離</div>
-              <div className="text-lg font-black text-slate-50">{targetObj.distKm} km</div>
+              <small className="block text-[11px] text-[#8b96a8]">時長</small>
+              <strong className="text-[18px] font-extrabold text-[#f3f6fb]">{fmtDur(targetObj.durationMin)}</strong>
             </div>
-            <div className="border-l border-white/10 pl-3">
-              <div className="text-[11px] text-slate-400">預估時間</div>
-              <div className="text-lg font-black text-slate-50">{fmtDur(targetObj.durationMin)}</div>
+            <div className="border-l border-white/16 pl-[14px]">
+              <small className="block text-[11px] text-[#8b96a8]">距離</small>
+              <strong className="text-[18px] font-extrabold text-[#f3f6fb]">{targetObj.distKm} km</strong>
             </div>
-            <div className="border-l border-white/10 pl-3">
-              <div className="text-[11px] text-slate-400">{isTm ? '跑步機時速' : '目標配速'}</div>
-              <div className="text-lg font-black text-emerald-300">{displayPace(targetObj.paceSec)}</div>
+            <div className="border-l border-white/16 pl-[14px]">
+              <small className="block text-[11px] text-[#8b96a8]">{isTm ? '跑步機時速' : '目標配速'}</small>
+              <strong className="text-[18px] font-extrabold text-[#22c55e]">{displayPace(targetObj.paceSec)}</strong>
               {!isTm && effectiveAdjSec > 0 ? (
-                <div className="text-[10px] font-semibold text-amber-300/90 mt-0.5">含環境 +{effectiveAdjSec}s/km</div>
+                <div className="text-[10px] font-bold text-[#f59e0b]">含環境 +{effectiveAdjSec}s/km</div>
               ) : null}
             </div>
           </div>
 
+          <div className="text-[12px] text-[#8b96a8] flex items-center gap-1.5 pt-1">
+            <span>⌚</span>
+            <span className="truncate">
+              {targetObj.realActivity
+                ? `已連結：${targetObj.realActivity.name || targetObj.realActivity.date}`
+                : state.icuId
+                  ? '已連結 Intervals.icu（點右上角 ⋯ 可手動連結活動）'
+                  : '尚未連結 Intervals.icu'}
+            </span>
+          </div>
+
           {matchedShoe ? (
-            <div className="mt-3 text-xs text-slate-400 flex items-center justify-between gap-2">
+            <div className="text-[12px] text-[#8b96a8] flex items-center justify-between gap-2 pt-1">
               <span>
-                建議跑鞋：<strong className="text-slate-100">{matchedShoe.name}</strong>
+                建議跑鞋：<strong className="text-[#f3f6fb]">{matchedShoe.name}</strong>
               </span>
-              <span className="tabular-nums">{matchedShoe.km.toFixed(0)} km · {matchedShoe.tags[0] || SHOE_CATEGORIES[0]}</span>
+              <span className="tabular-nums">{matchedShoe.km.toFixed(1)} km · {matchedShoe.tags[0] || SHOE_CATEGORIES[0]}</span>
             </div>
           ) : null}
         </div>
 
-        {/* Link Activity Drawer */}
+        {/* Link Activity Drawer (matching original modalLinkActivity) */}
         {linkOpen && !isReadOnly ? (
           <div className="rounded-2xl border border-emerald-500/40 bg-[#11161e] p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-sm font-extrabold text-slate-100">手動關聯實跑紀錄</h4>
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-extrabold text-slate-100">連結 Intervals.icu 活動（近 14 天）</h4>
               <div className="flex items-center gap-2">
-                {targetObj.realActivity ? (
-                  <button type="button" onClick={handleUnlinkRun} className="text-xs font-bold text-rose-300 hover:text-rose-200">
-                    解除關聯
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  onClick={() => void loadLinkCandidates()}
+                  disabled={linkLoading}
+                  title="重新抓取近 14 天紀錄"
+                  aria-label="重新抓取"
+                  className="w-8 h-8 rounded-full bg-white/8 flex items-center justify-center text-slate-200 hover:bg-white/15 disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${linkLoading ? 'animate-spin' : ''}`} />
+                </button>
                 <button type="button" onClick={() => setLinkOpen(false)} className="text-xs font-bold text-slate-400">
                   關閉
                 </button>
               </div>
             </div>
+
+            {linkFromCache && linkCacheReason ? (
+              <div className="rounded-xl border border-amber-400/40 bg-amber-500/12 px-3 py-2 text-[11.5px] text-amber-200 leading-relaxed">
+                ⚠ {linkCacheReason}。請至「我 → ⚙ 設定 → 連線與同步」確認編號與金鑰後再點右上角 ↻ 重抓。
+              </div>
+            ) : null}
+
+            <div className="text-[12px] text-slate-400 leading-relaxed">
+              選擇要配對至「<strong className="text-slate-100">{targetObj.title}</strong>（{targetObj.date || targetObj.day}）」的真實跑步紀錄：
+            </div>
+
+            {targetObj.realActivity?.id ? (
+              <button
+                type="button"
+                onClick={handleUnlinkRun}
+                className="w-full py-2.5 rounded-full bg-rose-500/15 border border-rose-400/40 text-xs font-bold text-rose-200 hover:bg-rose-500/25"
+              >
+                解除目前已連結的活動
+              </button>
+            ) : null}
+
             {linkLoading ? (
-              <div className="text-xs text-slate-400 py-3">載入近期跑步紀錄中…</div>
+              <div className="text-xs text-slate-400 py-3 text-center">正在抓取近 14 天 Intervals.icu 跑步紀錄…</div>
             ) : linkCandidates.length === 0 ? (
-              <div className="text-xs text-slate-400 py-3">尚無可關聯的跑步紀錄，請先同步 Intervals.icu 或匯入 CSV。</div>
+              <div className="text-xs text-slate-400 py-3 text-center">近 14 天找不到跑步活動，請確認 Intervals.icu 已同步或匯入 CSV。</div>
             ) : (
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                 {linkCandidates.map((run) => {
                   const isCurrent = Boolean(targetObj.realActivity?.id && run.id === targetObj.realActivity.id);
+                  const sameDay = run.date === targetObj.date;
                   return (
                     <button
                       key={`${run.id || run.date}_${run.distKm}_${run.durationMin}`}
@@ -574,13 +706,22 @@ export function WorkoutDetailModal() {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-100 truncate">
-                          {run.date} · {run.name || '跑步'}
+                        <strong className="text-[13px] text-slate-100 truncate">{run.name || '跑步'}</strong>
+                        <span className={`text-[11px] font-bold shrink-0 ${isCurrent ? 'text-emerald-400' : 'text-slate-400'}`}>
+                          {isCurrent ? '✓ 目前連結' : run.date}
                         </span>
-                        <span className="text-xs font-extrabold text-emerald-300 tabular-nums shrink-0">{run.distKm} km</span>
                       </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-                        {run.durationMin} 分 · {fmtPace(run.avgPaceSec)}/km{run.avgHR ? ` · HR ${run.avgHR}` : ''}
+                      <div className="text-[12px] text-slate-200 mt-1 tabular-nums">
+                        {run.distKm} km · {fmtDur(run.durationMin)} · 均配 {fmtPace(run.avgPaceSec) || '--'}/km
+                        {run.avgHR ? ` · 均心率 ${run.avgHR} bpm` : ''}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 mt-1.5 text-[10.5px] font-bold">
+                        <span className={`px-2 py-0.5 rounded-full ${run.isIndoor ? 'bg-sky-500/15 text-sky-300' : 'bg-emerald-500/15 text-emerald-300'}`}>
+                          {run.isIndoor ? '室內跑步機' : '戶外跑步'}
+                        </span>
+                        {sameDay ? <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">同日紀錄</span> : null}
+                        {run.load ? <span className="px-2 py-0.5 rounded-full bg-white/8 text-slate-300">負荷 {run.load}</span> : null}
+                        {run.rpe != null ? <span className="px-2 py-0.5 rounded-full bg-white/8 text-slate-300">RPE {run.rpe}</span> : null}
                       </div>
                     </button>
                   );
@@ -646,28 +787,77 @@ export function WorkoutDetailModal() {
           </div>
         ) : null}
 
-        {/* Steps Breakdown */}
-        <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-2.5">
-          <h4 className="text-sm font-extrabold text-slate-100">課表結構</h4>
-          {(targetObj.steps || []).map((st, idx) => (
-            <div
-              key={`${st.kind}_${idx}`}
-              className="rounded-xl border border-white/8 bg-[#171e29] px-3.5 py-2.5 flex items-center justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="text-sm font-bold text-slate-100">
-                  {st.repeat
-                    ? `${st.repeat} × ${st.workDur}（休 ${st.restDur}）`
-                    : st.stepTitle || st.label || st.duration || st.kind}
+        {/* Kotcha-style Vertical Color-Bar INSTRUCTIONS Card */}
+        <div className="rounded-[18px] border border-white/8 bg-[#11161e] p-4 space-y-3">
+          <div className="text-[11px] font-extrabold text-[#8b96a8] tracking-[0.9px]">INSTRUCTIONS</div>
+          {targetObj.lead ? (
+            <div className="text-[13px] text-[#8b96a8] leading-[1.5] pb-1">{targetObj.lead}</div>
+          ) : null}
+
+          <div className="space-y-3">
+            {(targetObj.steps || []).map((st, idx) => {
+              const barColor =
+                st.kind === 'prog'
+                  ? (['bg-[#38bdf8]', 'bg-[#22c55e]', 'bg-[#f59e0b]', 'bg-[#f43f5e]'][(st.progIdx || 0) % 4])
+                  : st.kind === 'interval'
+                    ? 'bg-[#22c55e]'
+                    : st.kind === 'float' || st.kind === 'strides'
+                      ? 'bg-[#f59e0b]'
+                      : st.kind === 'main'
+                        ? 'bg-[#a855f7]'
+                        : 'bg-white/85';
+              const isTall = Boolean(st.repeat || st.kind === 'main' || st.kind === 'prog');
+              return (
+                <div key={`${st.kind}_${idx}`} className="flex items-stretch gap-3">
+                  <div className={`w-1 rounded-full shrink-0 ${barColor} ${isTall ? 'min-h-[44px]' : 'min-h-[20px]'}`} />
+                  <div className="flex-1 min-w-0">
+                    {st.repeat ? (
+                      <>
+                        <span className="inline-block text-[11px] font-extrabold text-[#22c55e] bg-[rgba(34,197,94,0.14)] px-2 py-[2px] rounded-[6px] mb-1.5">
+                          {st.repeat}× 重複
+                        </span>
+                        <div className="flex gap-[22px] items-center flex-wrap tabular-nums">
+                          <div>
+                            <small className="block text-[11px] text-[#8b96a8]">快跑 {st.workDur}</small>
+                            <strong className="text-[19px] font-black text-[#f3f6fb]">{displayPace(st.paceSec)}</strong>
+                          </div>
+                          <div>
+                            <small className="block text-[11px] text-[#8b96a8]">恢復 {st.restDur}</small>
+                            <strong className="text-[16px] font-bold text-[#8b96a8]">
+                              {st.restPaceSec ? displayPace(st.restPaceSec) : '慢跑／步行'}
+                            </strong>
+                          </div>
+                        </div>
+                      </>
+                    ) : st.kind === 'prog' ? (
+                      <>
+                        <span className="inline-block text-[10.5px] font-extrabold text-[#7dd3fc] bg-[rgba(56,189,248,0.14)] px-2 py-[2px] rounded-[6px] mb-1">
+                          {st.stepTitle || st.label || '漸進配速'}
+                        </span>
+                        <div className="flex items-baseline gap-3 tabular-nums">
+                          {st.duration ? <strong className="text-[16px] font-extrabold text-[#f3f6fb]">{st.duration}</strong> : null}
+                          {st.paceSec ? <strong className="text-[18px] font-black text-[#22c55e]">{displayPace(st.paceSec)}</strong> : null}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 tabular-nums">
+                        <span className="text-[13.5px] font-semibold text-[#f3f6fb]">
+                          {st.stepTitle || st.label || st.duration || st.kind}
+                          {st.duration && (st.stepTitle || st.label) ? (
+                            <span className="text-[#8b96a8] font-semibold ml-1.5">{st.duration}</span>
+                          ) : null}
+                        </span>
+                        {st.paceSec ? (
+                          <strong className="text-[14px] font-extrabold text-[#22c55e] shrink-0">{displayPace(st.paceSec)}</strong>
+                        ) : null}
+                      </div>
+                    )}
+                    {st.note ? <div className="text-[11.5px] text-[#8b96a8] mt-1 leading-[1.45]">{st.note}</div> : null}
+                  </div>
                 </div>
-                {st.note ? <div className="text-xs text-slate-400 mt-0.5">{st.note}</div> : null}
-              </div>
-              <div className="text-right shrink-0 tabular-nums">
-                {!st.repeat && st.duration ? <div className="text-xs font-bold text-slate-300">{st.duration}</div> : null}
-                {st.paceSec ? <div className="text-xs font-extrabold text-emerald-300">{displayPace(st.paceSec)}</div> : null}
-              </div>
-            </div>
-          ))}
+              );
+            })}
+          </div>
         </div>
 
         {/* Weather / Location / Manual Today Sleep */}
@@ -767,12 +957,23 @@ export function WorkoutDetailModal() {
           ) : null}
 
           {isToday && !isReadOnly ? (
-            <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs text-slate-400">
-                今日睡眠：
-                <strong className="text-slate-100 ml-1">
-                  {freshSleep.sleepHrs != null ? fmtSleep(freshSleep.sleepHrs) : '尚無資料'}
-                </strong>
+            <div className="pt-2 border-t border-white/8 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-400">
+                  今日睡眠：
+                  <strong className="text-slate-100 ml-1">
+                    {freshSleep.sleepHrs != null ? fmtSleep(freshSleep.sleepHrs) : '尚無資料'}
+                  </strong>
+                </div>
+                <button
+                  type="button"
+                  disabled={sleepRefreshing}
+                  onClick={() => void handleForceRefreshSleep()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/8 text-[11px] font-bold text-sky-300 hover:bg-white/14 disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-3 h-3 ${sleepRefreshing ? 'animate-spin' : ''}`} />
+                  {sleepRefreshing ? '抓取中…' : '重新抓取睡眠'}
+                </button>
               </div>
               <div className="flex items-center gap-2">
                 <input
@@ -782,14 +983,14 @@ export function WorkoutDetailModal() {
                   max="16"
                   value={manualSleepInput}
                   onChange={(e) => setManualSleepInput(e.target.value)}
-                  placeholder="小時"
+                  placeholder="手動輸入小時"
                   aria-label="今日睡眠時數"
-                  className="w-20 h-9 rounded-lg bg-[#171e29] border border-white/15 px-2 text-xs text-slate-100 tabular-nums"
+                  className="flex-1 h-9 rounded-lg bg-[#171e29] border border-white/15 px-2.5 text-xs text-slate-100 tabular-nums"
                 />
                 <button
                   type="button"
                   onClick={handleSaveManualSleep}
-                  className="h-9 px-3 rounded-lg bg-white/10 text-xs font-bold text-slate-100 hover:bg-white/16"
+                  className="h-9 px-3.5 rounded-lg bg-white/10 text-xs font-bold text-slate-100 hover:bg-white/16"
                 >
                   更新睡眠
                 </button>
@@ -798,35 +999,37 @@ export function WorkoutDetailModal() {
           ) : null}
         </div>
 
-        {/* Nutrition Timeline */}
+        {/* Kotcha-style Blue-Bordered NUTRITION Card */}
         {nutrition ? (
-          <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-3">
+          <div className="rounded-[18px] border border-[rgba(56,189,248,0.28)] bg-[#11161e] p-[15px] space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-sm font-extrabold text-slate-100 flex items-center gap-1.5">
-                <Utensils className="w-4 h-4 text-amber-400" /> 補給時間軸
+              <h4 className="text-[12px] font-extrabold text-[#38bdf8] tracking-[0.8px] flex items-center gap-1.5">
+                <Utensils className="w-3.5 h-3.5" /> NUTRITION 補給時間軸
               </h4>
-              <span className="text-[11px] font-bold text-slate-400">{nutrition.heat.label}</span>
+              <span className="text-[11px] font-bold text-[#8b96a8]">{nutrition.heat.label}</span>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
-              <div className="rounded-xl bg-[#171e29] p-2.5">
-                <div className="text-[10px] text-slate-400">能量膠</div>
-                <strong className="text-sm text-amber-300">{nutrition.gelCount} 包（{nutrition.totalCarbsG}g）</strong>
+            <div className="grid grid-cols-2 gap-[10px] tabular-nums">
+              <div className="rounded-[12px] border border-white/8 bg-[#171e29] px-3 py-[10px]">
+                <small className="block text-[11px] text-[#8b96a8]">建議能量膠</small>
+                <strong className="block text-[20px] font-black text-[#f3f6fb] mt-0.5">{nutrition.gelCount} 包（{nutrition.totalCarbsG}g）</strong>
               </div>
-              <div className="rounded-xl bg-[#171e29] p-2.5">
-                <div className="text-[10px] text-slate-400">補碳速率</div>
-                <strong className="text-sm text-slate-100">{nutrition.actualRate} g/h</strong>
-              </div>
-              <div className="rounded-xl bg-[#171e29] p-2.5">
-                <div className="text-[10px] text-slate-400">預估消耗</div>
-                <strong className="text-sm text-slate-100">{nutrition.kCal} kcal</strong>
+              <div className="rounded-[12px] border border-white/8 bg-[#171e29] px-3 py-[10px]">
+                <small className="block text-[11px] text-[#8b96a8]">補碳速率 / 消耗</small>
+                <strong className="block text-[20px] font-black text-[#38bdf8] mt-0.5">{nutrition.actualRate} g/h</strong>
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="flex h-[9px] rounded-full overflow-hidden gap-[2px]">
+              <div className="bg-[#eab308]" style={{ flexGrow: 25 }} />
+              <div className="bg-[#22c55e]" style={{ flexGrow: 45 }} />
+              <div className="bg-[#38bdf8]" style={{ flexGrow: Math.max(10, Math.min(60, nutrition.actualRate)) }} />
+            </div>
+
+            <div className="rounded-[13px] border border-white/8 bg-white/[0.035] px-3 py-[10px]">
+              <div className="flex items-center justify-between text-[12px] text-[#8b96a8]">
                 <label htmlFor="gelCarbSlider">單包能量膠碳水</label>
-                <strong className="text-amber-300 tabular-nums">{nutrition.gelCarbG} g / 包</strong>
+                <strong className="text-[#22c55e] tabular-nums">{nutrition.gelCarbG} g / 包</strong>
               </div>
               <input
                 id="gelCarbSlider"
@@ -841,28 +1044,46 @@ export function WorkoutDetailModal() {
                     d.prefGelCarbG = val;
                   });
                 }}
-                className="w-full accent-amber-400"
+                className="w-full accent-[#22c55e] mt-2"
               />
+              <div className="flex gap-1.5 mt-2">
+                {[20, 25, 30, 40].map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => updateState((d) => { d.prefGelCarbG = g; })}
+                    className={`flex-1 py-[5px] rounded-full text-[11.5px] font-bold border transition ${
+                      (state.prefGelCarbG || 25) === g
+                        ? 'bg-[rgba(34,197,94,0.14)] border-[rgba(34,197,94,0.55)] text-[#22c55e]'
+                        : 'bg-[#171e29] border-white/8 text-[#8b96a8]'
+                    }`}
+                  >
+                    {g}g
+                  </button>
+                ))}
+              </div>
             </div>
 
             {nutrition.needDualCarb ? (
-              <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <div className="rounded-[10px] border border-[rgba(245,158,11,0.34)] bg-[rgba(245,158,11,0.11)] px-[10px] py-2 text-[11.5px] text-[#fcd34d] leading-[1.45]">
                 提醒：此補給密度建議選用「葡萄糖＋果糖」雙源碳水膠，降低腸胃不適風險。
               </div>
             ) : null}
 
-            <div className="flex flex-wrap gap-2">
+            <div className="relative pl-[22px] space-y-2 before:content-[''] before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-[2px] before:bg-[linear-gradient(180deg,#38bdf8,#22c55e)] before:opacity-55">
               {nutrition.nodes.map((n) => (
-                <div
-                  key={n.idx}
-                  className="rounded-lg border border-white/10 bg-[#171e29] px-2.5 py-1.5 text-xs tabular-nums"
-                >
-                  <span className="text-amber-300 font-bold">#{n.idx}</span> {n.min} 分（{n.km} km）
+                <div key={n.idx} className="relative pt-0.5 tabular-nums">
+                  <span className="absolute -left-[19px] top-[7px] w-[10px] h-[10px] rounded-full bg-[#07090d] border-[2.5px] border-white" />
+                  <div className="flex items-baseline justify-between gap-2">
+                    <strong className="text-[14px] font-black text-[#f3f6fb]">#{n.idx} · {n.min} 分</strong>
+                    <span className="text-[12.5px] font-bold text-[#38bdf8]">{n.km} km</span>
+                  </div>
                 </div>
               ))}
             </div>
-            <div className="text-xs text-slate-400 leading-relaxed">
-              補水：<strong className="text-slate-200">{nutrition.heat.water}</strong> · 電解質：{nutrition.heat.electro}
+
+            <div className="pt-2 border-t border-white/8 text-[12px] text-[#8b96a8] leading-relaxed">
+              補水：<strong className="text-[#f3f6fb]">{nutrition.heat.water}</strong> · 電解質：{nutrition.heat.electro}
             </div>
           </div>
         ) : null}
@@ -900,63 +1121,108 @@ export function WorkoutDetailModal() {
           </div>
         ) : null}
 
-        {/* AI Coach Pre-run & Post-run Panels */}
+        {/* Dual-state COACHING Panels (v15.3.2 blue pre / amber manual / green post) */}
         {!isReadOnly ? (
           <div className="grid grid-cols-1 gap-3">
-            <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-2.5">
+            <div className="rounded-[18px] border border-[rgba(56,189,248,0.32)] bg-[linear-gradient(135deg,rgba(56,189,248,0.09),#11161e)] p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h4 className="text-sm font-extrabold text-slate-100 flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-emerald-400" /> AI 跑前戰術
+                <h4 className="text-[13px] font-extrabold text-[#f3f6fb] flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-[#38bdf8]" /> AI 跑前戰術
                 </h4>
                 <button
                   type="button"
                   onClick={() => void handleRunPreAI()}
                   disabled={aiPreLoading}
-                  className="px-3 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-xs font-bold text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-50"
+                  className="px-3 py-1 rounded-full bg-white/8 border border-white/10 text-[11px] font-bold text-[#f3f6fb] disabled:opacity-50"
                 >
                   {aiPreLoading ? '分析中…' : targetObj.aiPreCache ? '重新產生' : '產生戰術'}
                 </button>
               </div>
               {targetObj.aiPreCache?.text ? (
                 <>
-                  <p className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">{targetObj.aiPreCache.text}</p>
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                  <p className="text-[13px] text-[#f3f6fb] leading-[1.6] whitespace-pre-wrap">{targetObj.aiPreCache.text}</p>
+                  <div className="flex items-center justify-between text-[11px] text-[#8b96a8] pt-1">
                     <span>{targetObj.aiPreCache.model} · {targetObj.aiPreCache.ts}</span>
                     <div className="flex items-center gap-1.5">
-                      <button type="button" onClick={() => handleFeedbackThumb('pre', 'up')} aria-label="喜歡戰術" className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-emerald-400">
+                      <button type="button" onClick={() => handleFeedbackThumb('pre', 'up')} aria-label="喜歡戰術" className="w-8 h-8 rounded-full bg-white/6 border border-white/8 flex items-center justify-center text-[#8b96a8] hover:text-[#22c55e]">
                         <ThumbsUp className="w-3.5 h-3.5" />
                       </button>
-                      <button type="button" onClick={() => handleFeedbackThumb('pre', 'down')} aria-label="調整風格" className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-rose-300">
+                      <button type="button" onClick={() => handleFeedbackThumb('pre', 'down')} aria-label="調整風格" className="w-8 h-8 rounded-full bg-white/6 border border-white/8 flex items-center justify-center text-[#8b96a8] hover:text-[#f43f5e]">
                         <ThumbsDown className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
                 </>
               ) : (
-                <p className="text-xs text-slate-500">結合天氣、睡眠與目標配速，為本堂課生成精簡的執行重點。</p>
+                <p className="text-[12px] text-[#8b96a8]">結合天氣、睡眠與目標配速，為本堂課生成精簡的執行重點。</p>
               )}
               {showStyleBox === 'pre' ? (
-                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-white/8">
-                  {AI_STYLE_QUICK_TAGS.map((tag) => (
-                    <button key={tag} type="button" onClick={() => handleStyleTag(tag)} className="px-2.5 py-1 rounded-full bg-white/8 text-[11px] text-slate-200 hover:bg-white/16">
-                      {tag}
+                <div className="space-y-2 pt-2 border-t border-white/8">
+                  <div className="text-[11px] font-bold text-slate-300">調整 AI 教練風格（可複選）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {AI_STYLE_QUICK_TAGS.map((tag) => {
+                      const active = calibTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => handleToggleCalibTag(tag)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition ${
+                            active
+                              ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                              : 'bg-white/8 border-transparent text-[#f3f6fb] hover:bg-white/14'
+                          }`}
+                        >
+                          {tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="text"
+                    value={calibNote}
+                    onChange={(e) => setCalibNote(e.target.value)}
+                    placeholder="選填：輸入一句調整建議（例如：多講配速執行）"
+                    className="w-full h-9 rounded-lg bg-black/30 border border-white/15 px-2.5 text-xs text-slate-100"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowStyleBox(null)}
+                      className="px-3 py-1.5 rounded-full bg-white/8 text-[11px] font-bold text-slate-300"
+                    >
+                      取消
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => void handleApplyCalibration('pre')}
+                      className="flex-1 py-1.5 rounded-full bg-emerald-500 text-slate-950 text-[11px] font-extrabold"
+                    >
+                      ✓ 套用偏好並重寫這篇
+                    </button>
+                  </div>
                 </div>
               ) : null}
             </div>
 
             {isDone ? (
-              <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-2.5">
+              <div
+                className={`rounded-[18px] border p-4 space-y-2.5 ${
+                  targetObj.realActivity
+                    ? 'border-[rgba(34,197,94,0.55)] bg-[linear-gradient(135deg,rgba(34,197,94,0.14),#11161e)]'
+                    : 'border-[rgba(245,158,11,0.36)] bg-[linear-gradient(135deg,rgba(245,158,11,0.09),#11161e)]'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-extrabold text-slate-100 flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-sky-400" /> AI 跑後講評
+                  <h4 className="text-[13px] font-extrabold text-[#f3f6fb] flex items-center gap-1.5">
+                    <Sparkles className={`w-4 h-4 ${targetObj.realActivity ? 'text-[#22c55e]' : 'text-[#f59e0b]'}`} />
+                    {targetObj.realActivity ? 'AI 跑後講評' : '體感筆記（待連結實跑活動）'}
                   </h4>
                   <button
                     type="button"
                     onClick={() => void handleRunPostAI()}
                     disabled={aiPostLoading}
-                    className="px-3 py-1.5 rounded-full bg-sky-500/20 border border-sky-500/40 text-xs font-bold text-sky-300 hover:bg-sky-500/30 disabled:opacity-50"
+                    className="px-3 py-1 rounded-full bg-white/8 border border-white/10 text-[11px] font-bold text-[#f3f6fb] disabled:opacity-50"
                   >
                     {aiPostLoading ? '講評中…' : targetObj.aiPostCache ? '更新講評' : '產生講評'}
                   </button>
@@ -974,18 +1240,18 @@ export function WorkoutDetailModal() {
                   }}
                   placeholder="輸入主觀體感（選填，例如：第 4 趟小腿緊繃、後段順暢）"
                   rows={2}
-                  className="w-full rounded-xl bg-[#171e29] border border-white/12 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+                  className="w-full rounded-[12px] bg-black/30 border border-white/16 px-3 py-2.5 text-[13px] text-[#f3f6fb] placeholder:text-[#5d6778] focus:outline-none focus:border-[#22c55e]"
                 />
                 {targetObj.aiPostCache?.text ? (
                   <>
-                    <p className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">{targetObj.aiPostCache.text}</p>
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                    <p className="text-[13px] text-[#f3f6fb] leading-[1.6] whitespace-pre-wrap">{targetObj.aiPostCache.text}</p>
+                    <div className="flex items-center justify-between text-[11px] text-[#8b96a8] pt-1">
                       <span>{targetObj.aiPostCache.model} · {targetObj.aiPostCache.ts}</span>
                       <div className="flex items-center gap-1.5">
-                        <button type="button" onClick={() => handleFeedbackThumb('post', 'up')} aria-label="喜歡講評" className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-emerald-400">
+                        <button type="button" onClick={() => handleFeedbackThumb('post', 'up')} aria-label="喜歡講評" className="w-8 h-8 rounded-full bg-white/6 border border-white/8 flex items-center justify-center text-[#8b96a8] hover:text-[#22c55e]">
                           <ThumbsUp className="w-3.5 h-3.5" />
                         </button>
-                        <button type="button" onClick={() => handleFeedbackThumb('post', 'down')} aria-label="調整講評風格" className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-rose-300">
+                        <button type="button" onClick={() => handleFeedbackThumb('post', 'down')} aria-label="調整講評風格" className="w-8 h-8 rounded-full bg-white/6 border border-white/8 flex items-center justify-center text-[#8b96a8] hover:text-[#f43f5e]">
                           <ThumbsDown className="w-3.5 h-3.5" />
                         </button>
                       </div>
@@ -993,12 +1259,50 @@ export function WorkoutDetailModal() {
                   </>
                 ) : null}
                 {showStyleBox === 'post' ? (
-                  <div className="flex flex-wrap gap-1.5 pt-2 border-t border-white/8">
-                    {AI_STYLE_QUICK_TAGS.map((tag) => (
-                      <button key={tag} type="button" onClick={() => handleStyleTag(tag)} className="px-2.5 py-1 rounded-full bg-white/8 text-[11px] text-slate-200 hover:bg-white/16">
-                        {tag}
+                  <div className="space-y-2 pt-2 border-t border-white/8">
+                    <div className="text-[11px] font-bold text-slate-300">調整 AI 教練風格（可複選）</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {AI_STYLE_QUICK_TAGS.map((tag) => {
+                        const active = calibTags.includes(tag);
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={() => handleToggleCalibTag(tag)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition ${
+                              active
+                                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                : 'bg-white/8 border-transparent text-[#f3f6fb] hover:bg-white/14'
+                            }`}
+                          >
+                            {tag}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <input
+                      type="text"
+                      value={calibNote}
+                      onChange={(e) => setCalibNote(e.target.value)}
+                      placeholder="選填：輸入一句調整建議（例如：多分析心率飄移）"
+                      className="w-full h-9 rounded-lg bg-black/30 border border-white/15 px-2.5 text-xs text-slate-100"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowStyleBox(null)}
+                        className="px-3 py-1.5 rounded-full bg-white/8 text-[11px] font-bold text-slate-300"
+                      >
+                        取消
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        onClick={() => void handleApplyCalibration('post')}
+                        className="flex-1 py-1.5 rounded-full bg-emerald-500 text-slate-950 text-[11px] font-extrabold"
+                      >
+                        ✓ 套用偏好並重寫這篇
+                      </button>
+                    </div>
                   </div>
                 ) : null}
               </div>
@@ -1010,15 +1314,20 @@ export function WorkoutDetailModal() {
         {!isReadOnly ? (
           <button
             type="button"
+            disabled={isFutureDate}
             onClick={() => toggleCompleteWorkout(wIdx, woIdx)}
-            className={`w-full h-12 rounded-full font-extrabold text-sm inline-flex items-center justify-center gap-2 transition active:scale-[0.98] ${
+            className={`w-full h-12 rounded-full font-extrabold text-[14px] inline-flex items-center justify-center gap-2 transition active:scale-[0.98] disabled:opacity-40 ${
               targetObj.completed
-                ? 'bg-[#171e29] border border-white/20 text-slate-100 hover:bg-[#1f2836]'
-                : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                ? 'bg-[#171e29] border border-white/16 text-[#f3f6fb]'
+                : 'bg-[#22c55e] text-[#052e16]'
             }`}
           >
             <Check className="w-4 h-4" />
-            {targetObj.completed ? '已完成（點擊改回未完成）' : '標記本堂已完成'}
+            {isFutureDate
+              ? '未來課表（尚不可提前標記完成）'
+              : targetObj.completed
+                ? '已完成（點擊改回未完成）'
+                : '標記本堂已完成'}
           </button>
         ) : null}
       </div>

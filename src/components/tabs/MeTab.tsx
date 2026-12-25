@@ -1,177 +1,204 @@
 import React from 'react';
-import { ChevronRight, Footprints, HeartPulse, History, Settings, Timer, User } from 'lucide-react';
+import { Settings, Trophy } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { fmtDur } from '../../core/dates';
+import { daysUntil, fmtDur, todayStr } from '../../core/dates';
 import { determineTier, getDerivedMarathonPaceAndDur, getPlanPaceSet } from '../../core/runnerProfile';
-
-export function MeTab() {
-  const { state, setOpenModal, openPastPlan } = useApp();
-  const mp = getDerivedMarathonPaceAndDur(state);
-  const tier = determineTier(state.raceType, mp.durMin);
-  const ladder = getPlanPaceSet(state);
-
-  return (
-    <div className="space-y-4 animate-fade-in">
-      {/* Profile card */}
-      <div className="rounded-2xl border border-white/10 bg-[#11161e] p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <div className="w-16 h-16 rounded-full bg-[#1f2836] border-2 border-white/15 flex items-center justify-center text-2xl font-black text-emerald-400">
-            {(state.userName || 'R').slice(0, 1).toUpperCase()}
-          </div>
-          <div>
-            <h2 className="text-xl font-black text-slate-50">{state.userName || '跑者檔案'}</h2>
-            <p className="text-xs text-slate-400 mt-1 tabular-nums">
-              Tier {tier} · 累積 {state.totalDistKm} km · 連跑 {state.streak} 天
-            </p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setOpenModal('account')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#171e29] border border-white/12 text-xs font-bold text-slate-200 hover:bg-[#1f2836]"
-          >
-            <User className="w-3.5 h-3.5" /> 個人資料
-          </button>
-          <button
-            type="button"
-            onClick={() => setOpenModal('meSettings')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#171e29] border border-white/12 text-xs font-bold text-slate-200 hover:bg-[#1f2836]"
-          >
-            <Settings className="w-3.5 h-3.5" /> 金鑰與備份
-          </button>
-        </div>
-      </div>
-
-      {/* Runner profiling cards (click to edit) */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <button
-          type="button"
-          onClick={() => setOpenModal('paces')}
-          className="text-left rounded-2xl border border-white/10 bg-[#11161e] p-4 hover:border-emerald-500/45 transition space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Timer className="w-4 h-4 text-emerald-400" />
-              <h3 className="text-sm font-extrabold text-slate-100">配速區間判斷 (runnerProfile)</h3>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-500" />
-          </div>
-          <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-xl bg-[#171e29] border border-white/8 p-2.5 text-center">
-              <div className="text-[10px] text-slate-400">有氧 Z2</div>
-              <div className="text-base font-black text-emerald-400 tabular-nums mt-0.5">{state.paces.z2 || '--'}</div>
-            </div>
-            <div className="rounded-xl bg-[#171e29] border border-white/8 p-2.5 text-center">
-              <div className="text-[10px] text-slate-400">門檻 T</div>
-              <div className="text-base font-black text-amber-300 tabular-nums mt-0.5">{state.paces.t || '--'}</div>
-            </div>
-            <div className="rounded-xl bg-[#171e29] border border-white/8 p-2.5 text-center">
-              <div className="text-[10px] text-slate-400">間歇 V</div>
-              <div className="text-base font-black text-rose-400 tabular-nums mt-0.5">{state.paces.v || '--'}</div>
-            </div>
-          </div>
-          <div className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>來源：{state.paces.source || '尚未設定'}</span>
-            {state.paces.confidence ? (
-              <span className="font-bold text-slate-300">
-                信心度：{state.paces.confidence === 'high' ? '高' : state.paces.confidence === 'medium' ? '中' : '低'}
-              </span>
-            ) : null}
-          </div>
-          <div className="pt-2 border-t border-white/8 text-[11px] text-slate-400 tabular-nums">
-            單調階梯：{fmtSecPair(ladder.vo2Sec)} (V) &lt; {fmtSecPair(ladder.tSec)} (T) &lt; {fmtSecPair(ladder.subTSec)} (Sub-T) &lt; {fmtSecPair(ladder.mpSec)} (MP) &lt; {fmtSecPair(ladder.easySec)} (Easy)
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setOpenModal('hrz')}
-          className="text-left rounded-2xl border border-white/10 bg-[#11161e] p-4 hover:border-rose-400/45 transition space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <HeartPulse className="w-4 h-4 text-rose-400" />
-              <h3 className="text-sm font-extrabold text-slate-100">心率區間判斷 (LTHR / HRR)</h3>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-500" />
-          </div>
-          <div className="grid grid-cols-5 gap-1.5 text-center tabular-nums">
-            {([
-              ['Z1', state.hrz.z1, 'text-slate-300'],
-              ['Z2', state.hrz.z2, 'text-emerald-400'],
-              ['Z3', state.hrz.z3, 'text-sky-400'],
-              ['Z4', state.hrz.z4, 'text-amber-300'],
-              ['Z5', state.hrz.z5, 'text-rose-400'],
-            ] as const).map(([lbl, val, cls]) => (
-              <div key={lbl} className="rounded-xl bg-[#171e29] border border-white/8 py-2">
-                <div className="text-[10px] text-slate-400">{lbl}</div>
-                <div className={`text-sm font-black mt-0.5 ${cls}`}>{val ?? '--'}</div>
-              </div>
-            ))}
-          </div>
-          <div className="text-[11px] text-slate-400">
-            方法：{state.hrz.method || '尚未設定'} · 預測完賽 {fmtDur(mp.durMin)}
-          </div>
-        </button>
-      </div>
-
-      {/* Shoes entry */}
-      <button
-        type="button"
-        onClick={() => setOpenModal('shoes')}
-        className="w-full text-left rounded-2xl border border-white/10 bg-[#11161e] p-4 flex items-center justify-between hover:border-white/25 transition"
-      >
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-sky-500/12 border border-sky-400/30 flex items-center justify-center text-sky-400">
-            <Footprints className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="text-sm font-extrabold text-slate-100">跑鞋輪替管理</div>
-            <div className="text-xs text-slate-400 mt-0.5">已登錄 {state.shoes.length} 雙 · 依課表類型自動建議</div>
-          </div>
-        </div>
-        <ChevronRight className="w-4 h-4 text-slate-500" />
-      </button>
-
-      {/* Past plans */}
-      <div className="space-y-2">
-        <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-400 px-1">
-          <History className="w-3.5 h-3.5" /> 歷史賽事計畫
-        </div>
-        {state.pastPlans.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-white/12 bg-[#11161e] p-6 text-center text-xs text-slate-500">
-            尚無封存的過往計畫。建立新計畫時會自動保留舊紀錄。
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {state.pastPlans.map((pp, idx) => (
-              <button
-                key={pp.id}
-                type="button"
-                onClick={() => openPastPlan(idx)}
-                className="text-left rounded-2xl border border-white/10 bg-[#11161e] p-4 flex items-center justify-between hover:border-white/25 transition"
-              >
-                <div>
-                  <div className="text-sm font-extrabold text-slate-100">{pp.raceName}</div>
-                  <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
-                    {pp.raceDate} · Tier {pp.tier} · 完成 {pp.doneCount}/{pp.totalCount}
-                  </div>
-                </div>
-                <span className={`text-xs font-extrabold ${pp.status === 'completed' ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {pp.status === 'completed' ? '已完成' : '已結束'}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
+import { WorkoutBadge } from '../shared/Primitives';
 
 function fmtSecPair(sec: number) {
   const m = Math.floor(sec / 60);
   const s = Math.round(sec % 60);
   return `${m}:${String(s === 60 ? 0 : s).padStart(2, '0')}`;
+}
+
+export function MeTab() {
+  const { state, setOpenModal, openPastPlan, openReview } = useApp();
+  const mp = getDerivedMarathonPaceAndDur(state);
+  const tier = determineTier(state.raceType, mp.durMin);
+  const ladder = getPlanPaceSet(state);
+  const daysToRace = state.raceDate ? daysUntil(state.raceDate, todayStr()) : null;
+
+  const hrzRows = [
+    { label: 'Z1 恢復區間', val: state.hrz.z1, color: 'text-[#8b96a8]' },
+    { label: 'Z2 有氧基礎', val: state.hrz.z2, color: 'text-[#22c55e]' },
+    { label: 'Z3 節奏有氧', val: state.hrz.z3, color: 'text-[#38bdf8]' },
+    { label: 'Z4 乳酸門檻', val: state.hrz.z4, color: 'text-[#f59e0b]' },
+    { label: 'Z5 最大攝氧', val: state.hrz.z5, color: 'text-[#f43f5e]' },
+  ];
+
+  return (
+    <div className="animate-fade-in">
+      {/* Profile Top Row with Trophy & Gear icon buttons (v15.3.2) */}
+      <div className="flex items-center justify-between mx-[2px] mt-1 mb-2">
+        <div className="text-[13px] font-extrabold text-[#8b96a8]">個人檔案</div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => openReview('yearly')}
+            title="年度回顧"
+            aria-label="開啟年度回顧"
+            className="w-10 h-10 rounded-full bg-[#171e29] border border-white/8 flex items-center justify-center text-[#f3f6fb] active:scale-95 transition"
+          >
+            <Trophy className="w-[18px] h-[18px] text-[#eab308]" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setOpenModal('meSettings')}
+            title="個人設定與跑鞋管理"
+            aria-label="開啟同步與設定"
+            className="w-10 h-10 rounded-full bg-[#171e29] border border-white/8 flex items-center justify-center text-[#f3f6fb] active:scale-95 transition"
+          >
+            <Settings className="w-[18px] h-[18px]" />
+          </button>
+        </div>
+      </div>
+
+      {/* Avatar + Name + Bio */}
+      <button
+        type="button"
+        onClick={() => setOpenModal('account')}
+        className="w-full text-left flex items-center gap-[14px] mt-2 mb-[14px] active:scale-[0.99] transition"
+      >
+        <div className="w-[62px] h-[62px] rounded-full bg-[#334155] border-2 border-white/16 flex items-center justify-center text-[24px] font-extrabold text-[#f3f6fb] shrink-0">
+          {(state.userName || '跑').slice(0, 1).toUpperCase()}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[21px] font-black text-[#f3f6fb] truncate">
+            {state.userName || '未設定名稱'}
+          </div>
+          <div className="text-[12px] text-[#8b96a8] mt-[2px]">
+            個人馬拉松訓練檔案 · Tier {tier}
+          </div>
+        </div>
+        <span className="text-[13px] text-[#8b96a8]">編輯 ›</span>
+      </button>
+
+      {/* 2-col KPI cards */}
+      <div className="grid grid-cols-2 gap-[10px] mb-[14px]">
+        <div className="bg-[#11161e] border border-white/8 rounded-[18px] p-[15px]">
+          <div className="text-[11px] text-[#8b96a8]">連續訓練天數</div>
+          <div className="text-[24px] font-black mt-[2px] tabular-nums">
+            <span aria-hidden="true">🔥</span> {state.streak || 0}
+          </div>
+        </div>
+        <div className="bg-[#11161e] border border-white/8 rounded-[18px] p-[15px]">
+          <div className="text-[11px] text-[#8b96a8]">近 6 週總距離</div>
+          <div className="text-[24px] font-black mt-[2px] tabular-nums">{state.totalDistKm} km</div>
+        </div>
+      </div>
+
+      {/* Current Plan */}
+      <div className="text-[12px] font-extrabold text-[#8b96a8] tracking-[0.9px] mt-5 mb-[10px] mx-[2px]">目前計畫</div>
+      <div className="bg-[#11161e] border border-white/8 rounded-[18px] p-[15px] mb-3 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[16px] font-extrabold text-[#f3f6fb] truncate">
+            {state.raceName || (state.raceType === 'HM' ? '半程馬拉松' : '全程馬拉松')}
+          </div>
+          <div className="text-[12px] text-[#8b96a8] mt-0.5 tabular-nums">
+            {daysToRace != null ? `D-${daysToRace}` : '--'} · 預測完賽 {fmtDur(mp.durMin)} · Tier {tier}
+          </div>
+        </div>
+        <WorkoutBadge type="race" raceType={state.raceType} size="lg" />
+      </div>
+
+      {/* My Paces (clickable) */}
+      <div className="text-[12px] font-extrabold text-[#8b96a8] tracking-[0.9px] mt-5 mb-[10px] mx-[2px]">我的配速</div>
+      <button
+        type="button"
+        onClick={() => setOpenModal('paces')}
+        className="w-full text-left bg-[#11161e] border border-white/8 rounded-[18px] p-[15px] mb-3 hover:border-white/16 active:scale-[0.99] transition"
+      >
+        <div className="flex items-center justify-between mb-[10px]">
+          <strong className="text-[14px] text-[#f3f6fb]">配速區間</strong>
+          <span className="text-[13px] text-[#8b96a8]">{state.paces.source || '點擊編輯'} ›</span>
+        </div>
+        <div className="grid grid-cols-3 gap-2 tabular-nums">
+          <div className="bg-[#171e29] border border-white/8 rounded-[12px] py-[10px] px-2 text-center">
+            <small className="block text-[11px] text-[#8b96a8]">Z2 有氧</small>
+            <strong className="block text-[16px] font-extrabold text-[#22c55e] mt-1">{state.paces.z2 || '--'}</strong>
+          </div>
+          <div className="bg-[#171e29] border border-white/8 rounded-[12px] py-[10px] px-2 text-center">
+            <small className="block text-[11px] text-[#8b96a8]">T 門檻</small>
+            <strong className="block text-[16px] font-extrabold text-[#f59e0b] mt-1">{state.paces.t || '--'}</strong>
+          </div>
+          <div className="bg-[#171e29] border border-white/8 rounded-[12px] py-[10px] px-2 text-center">
+            <small className="block text-[11px] text-[#8b96a8]">V 間歇</small>
+            <strong className="block text-[16px] font-extrabold text-[#f43f5e] mt-1">{state.paces.v || '--'}</strong>
+          </div>
+        </div>
+        <div className="mt-2.5 pt-2.5 border-t border-white/8 text-[11px] text-[#8b96a8] tabular-nums">
+          階梯：{fmtSecPair(ladder.vo2Sec)} &lt; {fmtSecPair(ladder.tSec)} &lt; {fmtSecPair(ladder.subTSec)} &lt; {fmtSecPair(ladder.mpSec)} &lt; {fmtSecPair(ladder.easySec)}
+        </div>
+      </button>
+
+      {/* Heart Rate Zones (Z1-Z5 clickable rows) */}
+      <div className="text-[12px] font-extrabold text-[#8b96a8] tracking-[0.9px] mt-5 mb-[10px] mx-[2px]">心率區間 (Z1–Z5)</div>
+      <button
+        type="button"
+        onClick={() => setOpenModal('hrz')}
+        className="w-full text-left bg-[#11161e] border border-white/8 rounded-[18px] p-[15px] mb-3 hover:border-white/16 active:scale-[0.99] transition"
+      >
+        <div className="flex items-center justify-between mb-1.5">
+          <strong className="text-[14px] text-[#f3f6fb]">心率區間</strong>
+          <span className="text-[12px] text-[#8b96a8]">{state.hrz.method || '點擊編輯'} ›</span>
+        </div>
+        <div>
+          {hrzRows.map((row, idx) => (
+            <div
+              key={row.label}
+              className={`flex items-center justify-between py-[7px] text-[13px] tabular-nums ${
+                idx < hrzRows.length - 1 ? 'border-b border-white/8' : 'pb-0'
+              }`}
+            >
+              <span className={`font-semibold ${row.color}`}>{row.label}</span>
+              <strong className="text-[#f3f6fb]">{row.val ? `≤ ${row.val} bpm` : '--'}</strong>
+            </div>
+          ))}
+        </div>
+      </button>
+
+      {/* Shoes shortcut */}
+      <button
+        type="button"
+        onClick={() => setOpenModal('shoes')}
+        className="w-full text-left bg-[#11161e] border border-white/8 rounded-[18px] px-[15px] py-3 mb-3 flex items-center justify-between hover:border-white/16 active:scale-[0.99] transition"
+      >
+        <span className="text-[14px] font-bold text-[#f3f6fb]">跑鞋輪替管理</span>
+        <span className="text-[13px] text-[#8b96a8]">已登錄 {state.shoes.length} 雙 ›</span>
+      </button>
+
+      {/* Past Plans */}
+      <div className="text-[12px] font-extrabold text-[#8b96a8] tracking-[0.9px] mt-5 mb-[10px] mx-[2px]">
+        過去計畫 (PAST PLANS)
+      </div>
+      {state.pastPlans.length === 0 ? (
+        <div className="bg-[#11161e] border border-dashed border-white/16 rounded-[18px] p-5 text-center text-[12px] text-[#5d6778]">
+          尚無封存的過往計畫。開啟新計畫時會自動保留舊紀錄。
+        </div>
+      ) : (
+        <div className="space-y-[10px]">
+          {state.pastPlans.map((pp, idx) => (
+            <button
+              key={pp.id}
+              type="button"
+              onClick={() => openPastPlan(idx)}
+              className="w-full text-left bg-[#11161e] border border-white/8 rounded-[18px] px-[15px] py-[14px] flex items-center justify-between gap-3 active:scale-[0.99] transition"
+            >
+              <div className="min-w-0">
+                <div className="text-[14px] font-extrabold text-[#f3f6fb] truncate">{pp.raceName}</div>
+                <div className="text-[12px] text-[#8b96a8] mt-0.5 tabular-nums">
+                  {pp.raceDate} · Tier {pp.tier} · 完成 {pp.doneCount}/{pp.totalCount}
+                </div>
+              </div>
+              {pp.status === 'completed' ? (
+                <span className="text-[20px] font-black text-[#22c55e] shrink-0">✓</span>
+              ) : (
+                <span className="text-[18px] font-black text-[#f43f5e] shrink-0">✕</span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }

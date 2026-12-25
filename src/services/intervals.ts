@@ -1,6 +1,7 @@
 import type { ActivityTelemetry, AppState, RunActivity, WellnessSeriesPoint, WorkoutItem } from '../types';
 import { addDays, fmtPace, fmtTreadmillSpeed, todayStr } from '../core/dates';
 import {
+  chooseBestPaceResult,
   computeEFStats,
   computeHRZones,
   computePacesFromActivities,
@@ -8,10 +9,14 @@ import {
   computeReadiness,
   computeStreakFromActivities,
   isIndoorRun,
+  pickStreamTargetRuns,
   type StreamData,
 } from '../core/runnerProfile';
-import { makeStableWorkoutUid } from '../core/scheduler';
+import { findMatchingShoe } from '../core/reviews';
+import { makeStableWorkoutUid, recomputeWeekLedgers } from '../core/scheduler';
+import { isValidIcuId } from '../core/security';
 import { buildSegmentsFromTelemetry, parseStreamsCsv, type IcuIntervalLike } from '../core/telemetry';
+import { saveToActivityArchive } from './storage';
 import { fetchWithTimeout } from './gemini';
 
 function makeAuth(icuKey: string): string {
@@ -75,24 +80,56 @@ export function dedupeRunCandidates(list: RunActivity[], curId?: string | null):
   });
 }
 
-export async function fetchRecentRunsForLinking(st: AppState, days = 14, curId?: string | null): Promise<RunActivity[]> {
-  if (!st.icuId || !st.icuKey) return dedupeRunCandidates(st.activities || [], curId);
-  const auth = makeAuth(st.icuKey);
-  const encId = encodeURIComponent(st.icuId);
+export interface LinkCandidatesResult {
+  list: RunActivity[];
+  fromCache: boolean;
+  reason: string;
+}
+
+export async function fetchRecentRunsForLinkingDetailed(
+  st: AppState,
+  days = 14,
+  curId?: string | null
+): Promise<LinkCandidatesResult> {
   const newest = todayStr();
   const oldest = addDays(newest, -days);
-  try {
-    const raw = await fetchIcuJson<Array<Record<string, unknown>>>(
-      `https://intervals.icu/api/v1/athlete/${encId}/activities?oldest=${oldest}&newest=${newest}`,
-      auth
+  const cacheList = () =>
+    dedupeRunCandidates(
+      (st.activities || []).filter((a) => !a.date || (a.date >= oldest && a.date <= newest) || a.id === curId),
+      curId
     );
-    const runs: RunActivity[] = (raw || [])
+
+  if (!st.icuId || !st.icuKey || !isValidIcuId(st.icuId)) {
+    return { list: cacheList(), fromCache: true, reason: '本機尚未填妥有效的 Intervals.icu 運動員編號或 API 金鑰' };
+  }
+  const auth = makeAuth(st.icuKey);
+  const encId = encodeURIComponent(st.icuId);
+  try {
+    const res = await fetchWithTimeout(
+      `https://intervals.icu/api/v1/athlete/${encId}/activities?oldest=${oldest}&newest=${newest}&_ts=${Date.now()}`,
+      { headers: { Authorization: auth }, cache: 'no-store' },
+      14000
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const raw = (await res.json()) as Array<Record<string, unknown>>;
+    if (!Array.isArray(raw)) return { list: [], fromCache: false, reason: '' };
+    const runs: RunActivity[] = raw
       .filter((a) => /run/i.test(String(a.type || '')))
       .map((a) => mapRawIcuActivity(a));
-    return dedupeRunCandidates([...runs, ...(st.activities || [])], curId);
-  } catch {
-    return dedupeRunCandidates(st.activities || [], curId);
+    return { list: dedupeRunCandidates(runs, curId), fromCache: false, reason: '' };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '逾時';
+    return {
+      list: cacheList(),
+      fromCache: true,
+      reason: `Intervals.icu 連線失敗 (${msg})，暫時顯示本機快取`,
+    };
   }
+}
+
+export async function fetchRecentRunsForLinking(st: AppState, days = 14, curId?: string | null): Promise<RunActivity[]> {
+  const res = await fetchRecentRunsForLinkingDetailed(st, days, curId);
+  return res.list;
 }
 
 function mapRawIcuActivity(a: Record<string, unknown>): RunActivity {
@@ -306,26 +343,47 @@ export async function silentSyncDayFromIntervals(st: AppState, dateStr: string):
   }
 }
 
+/** v15.3 啟動／同步後掃描近 14 天未連結課表卡：僅有 [RunCoach] 記號才自動抓取綁定，無記號留空不打擾 */
 export function autoLinkRunCoachActivities(st: AppState): number {
-  let linked = 0;
-  const byDate: Record<string, RunActivity[]> = {};
-  (st.activities || []).forEach((a) => {
-    if (!a.date) return;
-    byDate[a.date] = byDate[a.date] || [];
-    byDate[a.date].push(a);
-  });
-  (st.weeks || []).forEach((w) => {
+  if (!st.weeks?.length || !st.activities?.length) return 0;
+  const today = todayStr();
+  const oldest14 = addDays(today, -14);
+  const rcActs = st.activities.filter(
+    (a) => a && a.id && a.date && a.date >= oldest14 && a.date <= today && /\[runcoach\]/i.test(a.name || '')
+  );
+  if (!rcActs.length) return 0;
+  const usedIds = new Set<string>();
+  st.weeks.forEach((w) =>
     (w.workouts || []).forEach((wo) => {
-      if (wo.realActivity || !byDate[wo.date]?.length) return;
-      const best = [...byDate[wo.date]].sort((a, b) => Math.abs(a.distKm - wo.distKm) - Math.abs(b.distKm - wo.distKm))[0];
-      if (best) {
-        wo.realActivity = best;
-        wo.completed = true;
-        linked++;
+      if (wo.realActivity?.id) usedIds.add(wo.realActivity.id);
+    })
+  );
+  let linkedCount = 0;
+  st.weeks.forEach((w) =>
+    (w.workouts || []).forEach((wo) => {
+      if (wo.realActivity || !wo.date || wo.date < oldest14 || wo.date > today) return;
+      const hit = rcActs.find((a) => a.date === wo.date && a.id && !usedIds.has(a.id));
+      if (!hit || !hit.id) return;
+      usedIds.add(hit.id);
+      const wasCompleted = Boolean(wo.completed);
+      wo.realActivity = {
+        ...hit,
+        avgPaceSec:
+          hit.avgPaceSec || (hit.distKm > 0 && hit.durationMin > 0 ? Math.round((hit.durationMin * 60) / hit.distKm) : 0),
+      };
+      wo.completed = true;
+      if (!wasCompleted) {
+        const sh = findMatchingShoe(st.shoes || [], wo);
+        if (sh && hit.distKm) sh.km = +((Number(sh.km) || 0) + hit.distKm).toFixed(1);
       }
-    });
-  });
-  return linked;
+      saveToActivityArchive(st, wo);
+      linkedCount++;
+    })
+  );
+  if (linkedCount > 0) {
+    st.weeks.forEach((w) => recomputeWeekLedgers(w, st.raceType));
+  }
+  return linkedCount;
 }
 
 export async function syncIntervalsICU(st: AppState): Promise<AppState> {
@@ -371,19 +429,18 @@ export async function syncIntervalsICU(st: AppState): Promise<AppState> {
   const athleteThresholdMs = Number(runSetting.threshold_pace || athlete.threshold_pace || 0) || null;
 
   const hrz = computeHRZones(lthr, maxHR, (lastRhr.val as number) || null, st.age);
-  const actPaceRes = computePacesFromActivities(runs, athleteThresholdMs, lthr, hrz?.z4);
-  let nextPaces = actPaceRes.paces || st.paces;
+  let resolvedPace = computePacesFromActivities(runs, athleteThresholdMs, lthr, hrz?.z4);
+  let nextPaces = resolvedPace.paces || st.paces;
 
-  // 若無 ICU 門檻配速，補抓近期 4 趟戶外長跑串流跑滑動視窗
+  // 若無 ICU 門檻配速，補抓近 120 天內最快 + 最新的戶外長跑（最多 6 趟）串流跑滑動視窗
   if (!athleteThresholdMs) {
-    const streamTargets = runs.filter((a) => !a.isIndoor && a.id && a.durationMin >= 20).slice(-4);
+    const streamTargets = pickStreamTargetRuns(runs, 6);
     const streamResList = await Promise.all(
       streamTargets.map(async (r) => ({ date: r.date, streams: await fetchActivityStreams(r.id!, auth) }))
     );
     const streamPaces = computePacesFromStreams(streamResList, lthr);
-    if (streamPaces && (streamPaces.confidence === 'high' || !actPaceRes.paces)) {
-      nextPaces = streamPaces;
-    }
+    resolvedPace = chooseBestPaceResult(resolvedPace, streamPaces);
+    if (resolvedPace.paces) nextPaces = resolvedPace.paces;
   }
 
   const efStats = computeEFStats(runs);
@@ -439,7 +496,7 @@ export async function syncIntervalsICU(st: AppState): Promise<AppState> {
     lastIcuSyncMs: Date.now(),
     diag: {
       ...(st.diag || { paceTrace: null, planTrace: null, syncTrace: null }),
-      paceTrace: actPaceRes.trace,
+      paceTrace: resolvedPace.trace,
       syncTrace: {
         totalRuns: runs.length,
         outdoorRuns: runs.filter((r) => !r.isIndoor).length,

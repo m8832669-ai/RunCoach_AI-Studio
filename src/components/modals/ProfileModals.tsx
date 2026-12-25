@@ -24,6 +24,7 @@ import {
 import {
   computePeriodStats,
   detectColdStartPeriod,
+  fmtTemplateShort,
   getAvailableMonths,
   getAvailableYears,
 } from '../../core/reviews';
@@ -71,7 +72,7 @@ export function PacesModal() {
   };
 
   return (
-    <ModalShell title="配速區間設定" onClose={() => setOpenModal(null)} maxWidthClass="max-w-md">
+    <ModalShell title="配速區間設定" onClose={() => setOpenModal(null)} maxWidthClass="max-w-[480px]">
       <div className="space-y-4">
         <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-3">
           {[
@@ -167,7 +168,7 @@ export function HRZModal() {
   };
 
   return (
-    <ModalShell title="心率區間設定" onClose={() => setOpenModal(null)} maxWidthClass="max-w-md">
+    <ModalShell title="心率區間設定" onClose={() => setOpenModal(null)} maxWidthClass="max-w-[480px]">
       <div className="space-y-4">
         <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-2.5">
           <div className="text-xs font-bold text-slate-300">自動計算（LTHR / 儲備心率 HRR）</div>
@@ -258,7 +259,7 @@ export function AccountModal() {
   };
 
   return (
-    <ModalShell title="個人資料" onClose={() => setOpenModal(null)} maxWidthClass="max-w-md">
+    <ModalShell title="個人資料" onClose={() => setOpenModal(null)} maxWidthClass="max-w-[480px]">
       <div className="space-y-4">
         <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-3">
           <div>
@@ -338,7 +339,7 @@ export function ShoesModal() {
   };
 
   return (
-    <ModalShell title="我的跑鞋" onClose={() => setOpenModal(null)} maxWidthClass="max-w-lg">
+    <ModalShell title="我的跑鞋" onClose={() => setOpenModal(null)} maxWidthClass="max-w-[480px]">
       <div className="space-y-4">
         <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-3">
           <div className="text-xs font-extrabold text-slate-200">新增跑鞋</div>
@@ -451,7 +452,7 @@ export function MeSettingsModal() {
   };
 
   return (
-    <ModalShell title="金鑰、同步與備份" onClose={() => setOpenModal(null)} maxWidthClass="max-w-xl">
+    <ModalShell title="金鑰、同步與備份" onClose={() => setOpenModal(null)} maxWidthClass="max-w-[480px]">
       <div className="space-y-4">
         {/* Intervals.icu */}
         <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-3">
@@ -630,31 +631,81 @@ export function MeSettingsModal() {
 }
 
 export function CloudConflictModal() {
-  const { pendingConflictBundle, resolveConflict, setOpenModal } = useApp();
+  const { state, pendingConflictBundle, resolveConflict, downloadSafeBackup, setOpenModal } = useApp();
   if (!pendingConflictBundle) return null;
 
+  const c = pendingConflictBundle.core;
+  const prof = (c.profile || {}) as { userName?: string };
+  const pl = (c.plan || {}) as {
+    intensity?: string;
+    raceName?: string;
+    raceDate?: string;
+    bRace?: string;
+    bRaceDate?: string;
+    weekTemplate?: import('../../types').WeekTemplateRole[];
+  };
+  const intLbl = (v?: string) => (v === 'intense' ? 'Hard' : v === 'steady' ? 'Easy' : 'Normal');
+  const fmtIsoShort = (iso?: string) => (iso ? iso.slice(0, 16).replace('T', ' ') : '--');
+  const idMismatch = Boolean(c.icuId && state.icuId && c.icuId !== state.icuId);
+
   return (
-    <ModalShell title="偵測到雲端版本衝突" onClose={() => setOpenModal(null)} maxWidthClass="max-w-md">
-      <div className="space-y-4">
-        <div className="rounded-2xl border border-amber-400/40 bg-amber-500/10 p-4 text-xs text-slate-200 leading-relaxed space-y-1">
-          <p>雲端版本：<strong>v{pendingConflictBundle.core.rev}</strong>（{pendingConflictBundle.core.updatedAt?.slice(0, 16).replace('T', ' ')}）</p>
-          <p>來源裝置：{pendingConflictBundle.core.deviceName || '另一台裝置'}</p>
-          <p>請選擇要保留哪一份資料：</p>
+    <ModalShell title="偵測到雲端版本衝突" onClose={() => setOpenModal(null)} maxWidthClass="max-w-[480px]">
+      <div className="space-y-3.5">
+        {idMismatch ? (
+          <div className="rounded-xl border border-rose-400/50 bg-rose-500/12 px-3 py-2 text-xs text-rose-200 leading-relaxed">
+            ⚠ 帳號不一致警告：雲端存檔運動員 ID 為 <strong>{c.icuId}</strong>，本機為 <strong>{state.icuId}</strong>，請確認是否為同一跑者帳號！
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-2 gap-2.5 text-[11.5px]">
+          <div className="rounded-2xl border border-sky-400/40 bg-[#11161e] p-3 space-y-1.5">
+            <h4 className="text-xs font-extrabold text-sky-300">☁ 雲端版本</h4>
+            <div className="text-slate-400">來源裝置<strong className="block text-slate-100">{c.deviceName || '未知'} · rev {c.rev || 1}</strong></div>
+            <div className="text-slate-400">更新時間<strong className="block text-slate-100 tabular-nums">{fmtIsoShort(c.updatedAt)}</strong></div>
+            <div className="text-slate-400">姓名／難度<strong className="block text-slate-100">{prof.userName || '未設'} · {intLbl(pl.intensity)}</strong></div>
+            <div className="text-slate-400">主賽事<strong className="block text-slate-100">{pl.raceName || '未設'} ({pl.raceDate || '--'})</strong></div>
+            <div className="text-slate-400">B 級賽事<strong className="block text-slate-100">{pl.bRaceDate ? `${pl.bRace || 'B 賽'} (${pl.bRaceDate})` : '無'}</strong></div>
+            <div className="text-slate-400">每週排程<strong className="block text-slate-100">{fmtTemplateShort(Array.isArray(pl.weekTemplate) ? pl.weekTemplate : [])}</strong></div>
+            <div className="text-slate-400">配速基準<strong className="block text-slate-100">{c.paces?.t || '--'} ({c.paces?.source || '未設'})</strong></div>
+          </div>
+
+          <div className="rounded-2xl border border-emerald-400/40 bg-[#11161e] p-3 space-y-1.5">
+            <h4 className="text-xs font-extrabold text-emerald-300">📱 本機版本</h4>
+            <div className="text-slate-400">目前裝置<strong className="block text-slate-100">本機 · base {state.cloudBaseRev || 0}</strong></div>
+            <div className="text-slate-400">修改時間<strong className="block text-slate-100 tabular-nums">{fmtIsoShort(state.localUpdatedAt)}</strong></div>
+            <div className="text-slate-400">姓名／難度<strong className="block text-slate-100">{state.userName || '未設'} · {intLbl(state.intensity)}</strong></div>
+            <div className="text-slate-400">主賽事<strong className="block text-slate-100">{state.raceName || '未設'} ({state.raceDate || '--'})</strong></div>
+            <div className="text-slate-400">B 級賽事<strong className="block text-slate-100">{state.bRaceDate ? `${state.bRace || 'B 賽'} (${state.bRaceDate})` : '無'}</strong></div>
+            <div className="text-slate-400">每週排程<strong className="block text-slate-100">{fmtTemplateShort(state.weekTemplate || [])}</strong></div>
+            <div className="text-slate-400">配速基準<strong className="block text-slate-100">{state.paces?.t || '--'} ({state.paces?.source || '未設'})</strong></div>
+          </div>
         </div>
+
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          註：雲端版本僅同步訓練資料與舊課表紀錄，不會覆蓋介面版本；採用後會自動重新校準首週殘週與週跑量提醒。
+        </p>
+
         <div className="space-y-2.5">
           <button
             type="button"
             onClick={() => void resolveConflict('cloud')}
-            className="w-full py-3.5 rounded-full bg-sky-500 text-slate-950 font-extrabold text-sm"
+            className="w-full py-3.5 rounded-full bg-white text-slate-950 font-extrabold text-sm"
           >
-            採用雲端版本覆蓋本機
+            ☁ 採用雲端並覆蓋本機（不重推手錶）
           </button>
           <button
             type="button"
             onClick={() => void resolveConflict('local')}
-            className="w-full py-3.5 rounded-full bg-[#171e29] border border-white/15 text-slate-100 font-bold text-sm"
+            className="w-full py-3.5 rounded-full bg-emerald-500 text-slate-950 font-extrabold text-sm"
           >
-            保留本機版本並上傳覆蓋雲端
+            📱 以此裝置覆蓋雲端（並同步手錶）
+          </button>
+          <button
+            type="button"
+            onClick={downloadSafeBackup}
+            className="w-full py-3 rounded-full bg-[#171e29] border border-white/15 text-slate-200 font-bold text-xs"
+          >
+            💾 先匯出本機備份 JSON
           </button>
         </div>
       </div>
@@ -750,7 +801,7 @@ export function ReviewModal() {
     <ModalShell
       title={type === 'weekly' ? '週訓練回顧' : type === 'monthly' ? '月訓練回顧' : '年度訓練回顧'}
       onClose={closeReview}
-      maxWidthClass="max-w-2xl"
+      maxWidthClass="max-w-[480px]"
     >
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">

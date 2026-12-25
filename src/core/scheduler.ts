@@ -2087,17 +2087,28 @@ export function buildTrainingPlan(
     let peakIdx = -1;
     let bestKm = -1;
     weeks.forEach((w, idx) => {
-      if (w.phaseKey !== 'taper' && w.phaseKey !== 'race' && !w.hasBRace && !w.isDeload && w.plannedKm >= bestKm) {
+      if (w.phaseKey !== 'taper' && w.phaseKey !== 'race' && !w.hasBRace && !w.isDeload && !w.isResidualNew && w.plannedKm >= bestKm) {
         bestKm = w.plannedKm;
         peakIdx = idx;
       }
     });
+    if (peakIdx < 0) {
+      weeks.forEach((w, idx) => {
+        if (w.phaseKey !== 'taper' && w.phaseKey !== 'race' && !w.hasBRace && !w.isDeload && w.plannedKm >= bestKm) {
+          bestKm = w.plannedKm;
+          peakIdx = idx;
+        }
+      });
+    }
     if (peakIdx >= 0) {
       weeks[peakIdx].isPeak = true;
       actualPeakKm = bestKm;
     }
   } else if (weeks.length) {
-    actualPeakKm = Math.max(...weeks.map((w) => w.plannedKm));
+    const fullNonRace = weeks.filter((w) => w.phaseKey !== 'race' && !w.isResidualNew);
+    actualPeakKm = fullNonRace.length
+      ? Math.max(...fullNonRace.map((w) => w.plannedKm))
+      : Math.max(...weeks.map((w) => w.plannedKm));
   }
 
   const warnMsgs: string[] = [];
@@ -2106,9 +2117,22 @@ export function buildTrainingPlan(
       `保守銜接保護：目前進場跑量（週 ${initKm}k／長跑 ${initLr}k／每週 ${daysCount} 天）偏低，引擎已自動切換保守爬升斜率與 3 週波浪減量以降低受傷風險。`
     );
   }
-  if (totalWeeks > 3 && actualPeakKm > 0 && maxWeeklyKmByTime < initKm - 2) {
+  const hasTimeCapWarn = totalWeeks > 3 && actualPeakKm > 0 && maxWeeklyKmByTime < initKm - 2;
+  if (hasTimeCapWarn) {
     warnMsgs.push(
-      `時間預算提醒：依每週 ${daysCount} 天與科學上限（長跑 ≤${effectiveLrCapMin}分/${lrKmCap}k、品質 ≤${ip.qCapMin}分），安全週量上限約 ${Math.round(maxWeeklyKmByTime)} km，若想拉高週量建議多排 1 天有氧跑。`
+      `時間預算提醒：依每週 ${daysCount} 天與科學上限（長跑 ≤${effectiveLrCapMin}分/${lrKmCap}k、品質 ≤${ip.qCapMin}分），安全週量上限約 ${Math.round(maxWeeklyKmByTime)} km（實際最高週量約 ${actualPeakKm} km），若想貼近 ${initKm} km 建議多排 1 天有氧跑。`
+    );
+  } else if (totalWeeks > 3 && actualPeakKm > 0 && actualPeakKm < initKm - 3) {
+    warnMsgs.push(
+      `週量上限提醒：起始週量設為 ${initKm} km，但受限於單次長跑占比、起始長跑（${initLr}k）保護或課表時間上限（長跑 ≤${effectiveLrCapMin}分、品質 ≤${ip.qCapMin}分），實際最高週量約 ${actualPeakKm} km。若想貼近設定值，可增加每週跑步天數或調整起始長跑與強度。`
+    );
+  }
+  const firstWk = weeks[0];
+  if (firstWk?.isResidualNew && firstWk.plannedKm < initKm - 3) {
+    warnMsgs.push(
+      `首週殘週說明：第 1 週從今天起僅排入本週剩餘 ${firstWk.workouts.length} 課（${firstWk.plannedKm} km，未含本週已過日期），${
+        weeks.length > 1 ? '完整週跑量將於第 2 週起依設定展開。' : '故低於起始週量設定。'
+      }`
     );
   }
   st.planCapacityWarning = warnMsgs.join(' ');
@@ -2138,7 +2162,8 @@ export function buildTrainingPlan(
               : w.latePhase && (w.phaseKey === 'base' || w.phaseKey === 'build')
                 ? ' · 後期過渡'
                 : '';
-    w.subtitle = blkPrefix + baseName + suffix;
+    const residualNote = w.isResidualNew ? ` · 殘週（剩餘 ${w.workouts.length} 課）` : '';
+    w.subtitle = blkPrefix + baseName + suffix + residualNote;
   });
 
   return weeks;
@@ -2221,3 +2246,168 @@ export function rebuildFutureKeepingCompleted(
   }
   return st;
 }
+
+/**
+ * Re-evaluates residual Week 1 metadata, peak-week badge placement, and
+ * `planCapacityWarning` on an existing (localStorage / backup / cloud-restored)
+ * plan without altering any workout items or completed records.
+ */
+export function refreshPlanMetadata(st: AppState, todayIso?: string): AppState {
+  if (!st.weeks || !st.weeks.length) return st;
+  const refToday = todayIso || todayStr();
+  const raceType: RaceType = st.raceType || 'FM';
+  const isHM = raceType === 'HM';
+  const paces = getPlanPaceSet(st, refToday);
+  const baseIp = getIntensityParams(st.intensity);
+  const tpl = Array.isArray(st.weekTemplate) && st.weekTemplate.length === 7 ? st.weekTemplate : [];
+  const monSlots = tpl.map((r, i) => (r !== 'rest' ? i : -1)).filter((i) => i >= 0);
+  const daysCount = monSlots.length || Math.max(1, Number(st.daysPerWeek) || 4);
+
+  const initKm = Math.max(Number(st.initMileage) || Math.round((st.totalDistKm || 180) / 6) || 30, daysCount * 4);
+  const initLr = Number(st.initLongRun) || (isHM ? 12 : 16);
+  const minSafeInitKm = isHM ? (daysCount <= 2 ? 12 : 18) : daysCount <= 2 ? 22 : 28;
+  const minSafeInitLr = isHM ? 8 : 12;
+  const lowBaseGap = initKm < minSafeInitKm || initLr < minSafeInitLr || (!isHM && daysCount <= 2);
+  const ip: IntensityParams = lowBaseGap
+    ? {
+        ...baseIp,
+        slope: Math.min(baseIp.slope, 1.05),
+        lrStep: Math.min(baseIp.lrStep, 1.4),
+        deloadCycle: Math.min(baseIp.deloadCycle, 3),
+      }
+    : baseIp;
+
+  const effectiveLrCapMin = isHM ? ip.longCapMinHM : ip.longCapMinFM;
+  const lrKmCap = isHM ? ip.longKmCapHM : ip.longKmCapFM;
+  const lrShareCap = LR_SHARE_CAPS_BY_DAYS[daysCount] || 0.4;
+  const qRepPaceSec = Math.round(paces.easySec * 0.4 + paces.mpSec * 0.6);
+  const lrRepPaceSec = Math.round(paces.easySec * 0.7 + paces.mpSec * 0.3);
+  let otherDaysMaxKm = 0;
+  if (monSlots.length) {
+    monSlots.forEach((s) => {
+      const r = tpl[s];
+      if (r === 'long') return;
+      if (r === 'quality1' || r === 'quality2') otherDaysMaxKm += (ip.qCapMin * 60) / qRepPaceSec;
+      else otherDaysMaxKm += (ip.easyMaxMin * 60) / paces.easySec;
+    });
+  } else {
+    otherDaysMaxKm = Math.max(0, daysCount - 1) * ((ip.easyMaxMin * 60) / paces.easySec);
+  }
+  const lrShareMaxKm = otherDaysMaxKm * (lrShareCap / Math.max(0.1, 1 - lrShareCap));
+  const lrTimeMaxKm = (effectiveLrCapMin * 60) / lrRepPaceSec;
+  const maxLrByTriple = Math.min(lrKmCap, lrTimeMaxKm, lrShareMaxKm);
+  const maxWeeklyKmByTime = +(otherDaysMaxKm + maxLrByTriple).toFixed(1);
+
+  const weeks = st.weeks;
+  const firstWk = weeks[0];
+  if (firstWk) {
+    const hasLateFirstWorkout = Boolean(
+      firstWk.workouts?.length &&
+        firstWk.workouts.length < daysCount &&
+        !firstWk.restOverrideCount &&
+        firstWk.startDate &&
+        firstWk.workouts[0].date &&
+        firstWk.workouts[0].date > firstWk.startDate &&
+        !(firstWk.workouts[0].completed || firstWk.workouts[0].realActivity)
+    );
+    if (hasLateFirstWorkout && !firstWk.isResidualNew) {
+      firstWk.isResidualNew = true;
+    }
+  }
+
+  let actualPeakKm = 0;
+  const totalWeeks = weeks.length;
+  if (totalWeeks > 2) {
+    let peakIdx = -1;
+    let bestKm = -1;
+    weeks.forEach((w, idx) => {
+      w.isPeak = false;
+      if (w.phaseKey !== 'taper' && w.phaseKey !== 'race' && !w.hasBRace && !w.isDeload && !w.isResidualNew && w.plannedKm >= bestKm) {
+        bestKm = w.plannedKm;
+        peakIdx = idx;
+      }
+    });
+    if (peakIdx < 0) {
+      weeks.forEach((w, idx) => {
+        if (w.phaseKey !== 'taper' && w.phaseKey !== 'race' && !w.hasBRace && !w.isDeload && w.plannedKm >= bestKm) {
+          bestKm = w.plannedKm;
+          peakIdx = idx;
+        }
+      });
+    }
+    if (peakIdx >= 0) {
+      weeks[peakIdx].isPeak = true;
+      actualPeakKm = bestKm;
+    }
+  } else {
+    const fullNonRace = weeks.filter((w) => w.phaseKey !== 'race' && !w.isResidualNew);
+    actualPeakKm = fullNonRace.length
+      ? Math.max(...fullNonRace.map((w) => w.plannedKm))
+      : Math.max(...weeks.map((w) => w.plannedKm));
+  }
+
+  const warnMsgs: string[] = [];
+  if (lowBaseGap) {
+    warnMsgs.push(
+      `保守銜接保護：目前進場跑量（週 ${initKm}k／長跑 ${initLr}k／每週 ${daysCount} 天）偏低，引擎已自動切換保守爬升斜率與 3 週波浪減量以降低受傷風險。`
+    );
+  }
+  const hasTimeCapWarn = totalWeeks > 3 && actualPeakKm > 0 && maxWeeklyKmByTime < initKm - 2;
+  if (hasTimeCapWarn) {
+    warnMsgs.push(
+      `時間預算提醒：依每週 ${daysCount} 天與科學上限（長跑 ≤${effectiveLrCapMin}分/${lrKmCap}k、品質 ≤${ip.qCapMin}分），安全週量上限約 ${Math.round(maxWeeklyKmByTime)} km（實際最高週量約 ${actualPeakKm} km），若想貼近 ${initKm} km 建議多排 1 天有氧跑。`
+    );
+  } else if (totalWeeks > 3 && actualPeakKm > 0 && actualPeakKm < initKm - 3) {
+    warnMsgs.push(
+      `週量上限提醒：起始週量設為 ${initKm} km，但受限於單次長跑占比、起始長跑（${initLr}k）保護或課表時間上限（長跑 ≤${effectiveLrCapMin}分、品質 ≤${ip.qCapMin}分），實際最高週量約 ${actualPeakKm} km。若想貼近設定值，可增加每週跑步天數或調整起始長跑與強度。`
+    );
+  }
+  if (firstWk?.isResidualNew && firstWk.plannedKm < initKm - 3) {
+    warnMsgs.push(
+      `首週殘週說明：第 1 週從今天起僅排入本週剩餘 ${firstWk.workouts.length} 課（${firstWk.plannedKm} km，未含本週已過日期），${
+        weeks.length > 1 ? '完整週跑量將於第 2 週起依設定展開。' : '故低於起始週量設定。'
+      }`
+    );
+  } else if (firstWk?.hasMixedFreeze && firstWk.plannedKm < initKm - 3) {
+    warnMsgs.push(
+      `首週凍結說明：第 1 週目前為 ${firstWk.plannedKm} km（低於起始週量 ${initKm} km），因為本週部分已完成／已過日期課表已凍結保留不會覆寫，重整頁面亦不會改動既有課表。若想依最新設定重排完整週量，可至「計畫」調整天數或開啟新賽季。`
+    );
+  } else if (firstWk && firstWk.plannedKm < initKm - 5 && !warnMsgs.length) {
+    warnMsgs.push(
+      `首週跑量說明：第 1 週目前為 ${firstWk.plannedKm} km（低於起始週量 ${initKm} km），主因是受起始長跑（${initLr}k）保護、單次長跑占比與課表時間上限影響；完整週量將於後續週次依設定展開。`
+    );
+  }
+  st.planCapacityWarning = warnMsgs.join(' ');
+
+  weeks.forEach((w) => {
+    if (w.phaseKey === 'race') {
+      w.subtitle = '比賽週 · 準備起飛！';
+      return;
+    }
+    if (w.hasBRace) {
+      w.subtitle = `B 級賽事週 · ${st.bRace || '以賽代練'}`;
+      return;
+    }
+    const baseName =
+      w.phaseKey === 'taper' ? '減量調整週' : w.phaseKey === 'specific' ? '專項高峰週' : w.phaseKey === 'build' ? '門檻建構週' : '基礎打底週';
+    const blkPrefix = w.blockLabel ? `${w.blockLabel} · ` : '';
+    const suffix = w.hasBRaceRecovery
+      ? ' · 賽後品質鎖定恢復'
+      : w.isBlockBridge
+        ? ' · 換期銜接週'
+        : w.isPeak
+          ? ' · 巔峰跑量'
+          : w.isDeload
+            ? ' · 波浪減量'
+            : w.isPostDeloadRebound
+              ? ' · 波浪回升推進'
+              : w.latePhase && (w.phaseKey === 'base' || w.phaseKey === 'build')
+                ? ' · 後期過渡'
+                : '';
+    const residualNote = w.isResidualNew ? ` · 殘週（剩餘 ${w.workouts.length} 課）` : '';
+    w.subtitle = blkPrefix + baseName + suffix + residualNote;
+  });
+
+  return st;
+}
+

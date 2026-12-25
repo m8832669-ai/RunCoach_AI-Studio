@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyWeeklyCoachSettlement, clampCoachCalibration } from '../core/calibration';
 import { addDays } from '../core/dates';
-import { buildTrainingPlan, getWorkoutQualityWorkMin, rebuildFutureKeepingCompleted, recomputeWeekLedgers } from '../core/scheduler';
+import {
+  buildTrainingPlan,
+  getWorkoutQualityWorkMin,
+  rebuildFutureKeepingCompleted,
+  recomputeWeekLedgers,
+  refreshPlanMetadata,
+} from '../core/scheduler';
 import { emptyState } from '../services/storage';
 
 function makeBaseState(raceType: 'FM' | 'HM', weeksAhead: number, days: string[], intensity: 'steady' | 'balanced' | 'intense' = 'balanced') {
@@ -92,3 +98,49 @@ test('clampCoachCalibration never speeds up pace and weekly settlement adjusts o
   assert.match(st.lastSettlementLog, /完成率 0%/);
   assert.equal(st.weeks[1].workouts.some((x) => x.type === 'quality'), false);
 });
+
+test('residual Week 1 is labeled clearly, excluded from isPeak, and explains mileage gap', () => {
+  // 2026-12-24 is Thursday, so fresh create trims Mon-Wed from Week 1
+  const st = makeBaseState('FM', 5, ['週一', '週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '60';
+  st.initLongRun = '16';
+  const weeks = buildTrainingPlan(st, { isFreshCreate: true, todayIso: '2026-12-24' });
+  assert.equal(weeks[0].isResidualNew, true);
+  assert.equal(weeks[0].isPeak, false);
+  assert.match(weeks[0].subtitle, /殘週（剩餘 \d+ 課）/);
+  assert.match(st.planCapacityWarning, /首週殘週說明/);
+});
+
+test('planCapacityWarning surfaces actual peak below initMileage even under short/capped plans', () => {
+  const st = makeBaseState('FM', 6, ['週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '60';
+  st.initLongRun = '12';
+  const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' }); // Monday (full week)
+  const peakWk = weeks.find((w) => w.isPeak);
+  assert.ok(peakWk);
+  assert.ok(peakWk.plannedKm < 57, `expected capped peak below 57km, got ${peakWk.plannedKm}`);
+  assert.match(st.planCapacityWarning, /(週量上限提醒|時間預算提醒)/);
+  assert.match(st.planCapacityWarning, new RegExp(`${peakWk.plannedKm} km`));
+});
+
+test('refreshPlanMetadata repairs legacy/cloud-restored plans without touching workouts', () => {
+  const st = makeBaseState('FM', 6, ['週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '60';
+  st.initLongRun = '12';
+  st.weeks = buildTrainingPlan(st, { isFreshCreate: true, todayIso: '2026-12-24' });
+  const origCount = st.weeks[0].workouts.length;
+  // Simulate an older cloud-restored plan lacking metadata & warnings
+  st.weeks[0].isResidualNew = false;
+  st.weeks[0].isPeak = true;
+  st.weeks[0].subtitle = '基礎打底週 · 巔峰跑量';
+  st.planCapacityWarning = '';
+
+  refreshPlanMetadata(st, '2026-12-24');
+  assert.equal(st.weeks[0].workouts.length, origCount);
+  assert.equal(st.weeks[0].isResidualNew, true);
+  assert.equal(st.weeks[0].isPeak, false);
+  assert.match(st.weeks[0].subtitle, /殘週（剩餘 \d+ 課）/);
+  assert.match(st.planCapacityWarning, /首週殘週說明/);
+  assert.match(st.planCapacityWarning, /(週量上限提醒|時間預算提醒)/);
+});
+

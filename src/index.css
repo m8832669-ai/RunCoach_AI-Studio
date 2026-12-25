@@ -35,7 +35,7 @@
     padding: 0;
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Noto Sans TC", "Inter", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Noto Sans TC", sans-serif;
     min-height: 100vh;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
@@ -78,10 +78,18 @@
   padding-bottom: var(--safe-b);
 }
 
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--text) !important;
+  -webkit-box-shadow: 0 0 0 1000px var(--surface-2) inset !important;
+  transition: background-color 5000s ease-in-out 0s;
+}
+
 @keyframes fadeInUp {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -90,7 +98,43 @@
 }
 
 .animate-fade-in {
-  animation: fadeInUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: fadeInUp 0.2s ease;
+}
+
+.hatched-locked {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    rgba(255, 255, 255, 0.03) 6px,
+    rgba(255, 255, 255, 0.03) 12px
+  );
+}
+
+.reorder-ghost {
+  position: fixed !important;
+  z-index: 260 !important;
+  pointer-events: none !important;
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.72), 0 0 0 1.5px rgba(34, 197, 94, 0.65) !important;
+  transform: scale(1.02) !important;
+  opacity: 0.96 !important;
+  margin: 0 !important;
+}
+
+.dragging-src {
+  opacity: 0.25 !important;
+}
+
+.drag-over-slot {
+  border-color: rgba(34, 197, 94, 0.85) !important;
+  background: rgba(34, 197, 94, 0.12) !important;
+  box-shadow: 0 0 0 1.5px rgba(34, 197, 94, 0.45) inset;
+}
+
+.drag-over-empty-slot {
+  border-color: rgba(56, 189, 248, 0.85) !important;
+  border-style: dashed !important;
+  background: rgba(56, 189, 248, 0.10) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

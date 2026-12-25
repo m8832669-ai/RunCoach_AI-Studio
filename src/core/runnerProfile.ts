@@ -194,6 +194,66 @@ export function computePacesFromStreams(
   return null;
 }
 
+/** 從歷史跑步紀錄中挑出最適合抓逐秒串流的戶外候選趟次（兼顧最快實跑與最新實跑） */
+export function pickStreamTargetRuns(runs: RunActivity[], limit = 6): RunActivity[] {
+  if (!Array.isArray(runs) || limit <= 0) return [];
+  const eligible = runs.filter(
+    (a) =>
+      a &&
+      a.id &&
+      !isIndoorRun(a) &&
+      a.durationMin >= 20 &&
+      a.distKm > 0
+  );
+  if (eligible.length <= limit) return eligible;
+
+  const fastQuota = Math.ceil(limit / 2);
+  const byFastest = [...eligible]
+    .filter((a) => {
+      const sec = (a.durationMin * 60) / a.distKm;
+      return sec >= 180 && sec <= 660;
+    })
+    .sort((a, b) => a.durationMin / a.distKm - b.durationMin / b.distKm);
+
+  const byNewest = [...eligible].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  const picked: RunActivity[] = [];
+  const seen = new Set<string>();
+  const add = (r: RunActivity) => {
+    const id = r.id as string;
+    if (seen.has(id) || picked.length >= limit) return;
+    seen.add(id);
+    picked.push(r);
+  };
+
+  for (const r of byFastest.slice(0, fastQuota)) add(r);
+  for (const r of byNewest) add(r);
+  return picked;
+}
+
+/** 決定最終配速來源：實際門檻／高信心串流優先，無高強度錨點時保留純 EF × LTHR 外推（不另加折扣係數） */
+export function chooseBestPaceResult(
+  actPaceRes: { paces: PaceZones | null; trace: PaceTrace },
+  streamPaces: PaceZones | null
+): { paces: PaceZones | null; trace: PaceTrace } {
+  if (streamPaces && streamPaces.confidence === 'high') {
+    return {
+      paces: streamPaces,
+      trace: { ...actPaceRes.trace, chosenTier: 'STREAM_WINDOW', reason: 'STREAM_HIGH_CONF' },
+    };
+  }
+  if (actPaceRes.trace.chosenTier === 'T2_EF_LTHR' && actPaceRes.paces) {
+    return actPaceRes;
+  }
+  if (streamPaces) {
+    return {
+      paces: streamPaces,
+      trace: { ...actPaceRes.trace, chosenTier: 'STREAM_WINDOW', reason: 'STREAM_FALLBACK' },
+    };
+  }
+  return actPaceRes;
+}
+
 export function computePacesFromActivities(
   runs: RunActivity[],
   athleteThresholdMs: number | null | undefined,

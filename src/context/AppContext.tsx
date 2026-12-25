@@ -10,12 +10,13 @@ import type {
 } from '../types';
 import { addDays, fmtPace, getISOWeekKey, todayStr } from '../core/dates';
 import { applyWeeklyCoachSettlement, buildWorkoutProposal } from '../core/calibration';
-import { buildTemplateFromRunDays, normalizeRunDaysState } from '../core/reviews';
+import { buildTemplateFromRunDays, findMatchingShoe, normalizeRunDaysState } from '../core/reviews';
 import { computeReadiness, determineTier, getDerivedMarathonPaceAndDur, getPlanPaceSet, verifyPaceLadderMonotonic } from '../core/runnerProfile';
 import {
   buildTrainingPlan,
   rebuildFutureKeepingCompleted,
   recomputeWeekLedgers,
+  refreshPlanMetadata,
 } from '../core/scheduler';
 import { applyChatProposalToState } from '../ai/chatProposals';
 import {
@@ -26,7 +27,12 @@ import {
   saveState,
   saveToActivityArchive,
 } from '../services/storage';
-import { autoPushPlanToIntervals, deleteSingleIcuWorkout, syncIntervalsICU } from '../services/intervals';
+import {
+  autoLinkRunCoachActivities,
+  autoPushPlanToIntervals,
+  deleteSingleIcuWorkout,
+  syncIntervalsICU,
+} from '../services/intervals';
 import {
   applyCloudBundleToLocal,
   connectGitHubGist,
@@ -102,10 +108,11 @@ interface AppContextValue {
   dismissProposal: (wIdx: number, woIdx: number) => void;
   undoProposal: (wIdx: number, woIdx: number) => void;
   deleteWorkout: (wIdx: number, woIdx: number) => Promise<void>;
-  confirmCancelBRace: (mode: 'keep' | 'rebuild') => Promise<void>;
+  confirmCancelBRace: (mode: 'restore' | 'rest') => Promise<void>;
+  clearBRaceFromPlan: () => void;
   acceptChatProposal: (propId: string) => void;
   dismissChatProposal: (propId: string) => void;
-  saveReorderedWeek: (wIdx: number, reordered: WorkoutItem[]) => void;
+  saveReorderedWeek: (wIdx: number, reordered: WorkoutItem[], vacatedDates?: string[]) => void;
   rebuildPlanFromSettings: (isFresh?: boolean) => void;
   syncFromIcu: (silent?: boolean) => Promise<void>;
   pushToCloud: (silent?: boolean) => Promise<void>;
@@ -127,7 +134,8 @@ function cloneState(st: AppState): AppState {
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>(() => {
-    const loaded = loadState();
+    const loaded = refreshPlanMetadata(loadState());
+    autoLinkRunCoachActivities(loaded);
     const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     if (params?.get('autostart') === '1') {
       loaded.onboardingDone = true;
@@ -148,6 +156,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [openModal, setOpenModal] = useState<ModalId>(() => {
     const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     if (params?.get('autostart') === '1') return null;
+    if (state.ghToken && state.ghGistId) return null;
     return !state.onboardingDone && (!state.weeks || !state.weeks.length) ? 'onboarding' : null;
   });
   const [onboardingMode, setOnboardingMode] = useState<'onboarding' | 'newPlan'>('onboarding');
@@ -157,6 +166,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [selectedPastPlanIdx, setSelectedPastPlanIdx] = useState(0);
   const [pendingConflictBundle, setPendingConflictBundle] = useState<CloudBundle | null>(null);
   const pushTimerRef = useRef<number | null>(null);
+  const lastCloudCheckMsRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -308,18 +318,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const toggleCompleteWorkout = useCallback(
     (wIdx: number, woIdx: number) => {
+      const target = stateRef.current.weeks?.[wIdx]?.workouts?.[woIdx];
+      if (!target) return;
+      if (target.date && target.date > todayStr()) {
+        showToast('未來日期課表不可提前標記完成');
+        return;
+      }
+      let toastText = '已取消完成';
       updateState(
         (d) => {
           const w = d.weeks?.[wIdx];
           const wo = w?.workouts?.[woIdx];
           if (!w || !wo) return;
           wo.completed = !wo.completed;
+          const sh = findMatchingShoe(d.shoes || [], wo);
+          if (sh && wo.distKm) {
+            sh.km = Math.max(0, +((Number(sh.km) || 0) + (wo.completed ? wo.distKm : -wo.distKm)).toFixed(1));
+          }
           if (wo.realActivity) saveToActivityArchive(d, wo);
           recomputeWeekLedgers(w, d.raceType);
+          toastText = wo.completed
+            ? sh
+              ? `已手動標記完成，${sh.name} 里程 +${wo.distKm} km`
+              : '已手動標記完成（等待裝置同步）'
+            : '已取消完成';
         },
         { markCloudDirty: true }
       );
-      showToast('已更新完成狀態');
+      showToast(toastText);
     },
     [updateState, showToast]
   );
@@ -428,30 +454,85 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const confirmCancelBRace = useCallback(
-    async (mode: 'keep' | 'rebuild') => {
+    async (mode: 'restore' | 'rest') => {
+      const ref = activeWorkoutRef;
+      const curState = stateRef.current;
+      const targetWo = ref && !ref.readOnlyPast ? curState.weeks?.[ref.wIdx]?.workouts?.[ref.woIdx] : null;
+      const bDate = targetWo?.date || curState.bRaceDate || '';
+
+      if (mode === 'rest' && targetWo && curState.icuId && curState.icuKey) {
+        void deleteSingleIcuWorkout(curState, targetWo);
+      }
+
       updateState(
         (d) => {
           d.bRace = '';
           d.bRaceDate = '';
-          if (mode === 'rebuild') {
+          if (mode === 'restore') {
+            if (bDate && Array.isArray(d.restOverrideDates)) {
+              d.restOverrideDates = d.restOverrideDates.filter((dt) => dt !== bDate);
+            }
             rebuildFutureKeepingCompleted(d);
             applyWeeklyCoachSettlement(d);
+            d.planDirty = false;
           } else {
+            if (bDate) {
+              d.restOverrideDates = Array.isArray(d.restOverrideDates) ? d.restOverrideDates : [];
+              if (!d.restOverrideDates.includes(bDate)) d.restOverrideDates.push(bDate);
+            }
             d.weeks.forEach((w) => {
               const before = w.workouts.length;
-              w.workouts = w.workouts.filter((x) => x.type !== 'b-race');
-              if (w.workouts.length !== before) recomputeWeekLedgers(w, d.raceType);
+              w.workouts = w.workouts.filter((x) => x.type !== 'b-race' && (!bDate || x.date !== bDate));
+              if (w.workouts.length !== before) {
+                w.hasBRace = false;
+                const baseName =
+                  w.phaseKey === 'taper'
+                    ? '減量調整週'
+                    : w.phaseKey === 'specific'
+                      ? '專項高峰週'
+                      : w.phaseKey === 'build'
+                        ? '門檻建構週'
+                        : '基礎打底週';
+                w.subtitle = (w.blockLabel ? `${w.blockLabel} · ` : '') + baseName;
+                recomputeWeekLedgers(w, d.raceType);
+              }
             });
           }
         },
         { markCloudDirty: true }
       );
+      if (mode === 'restore' && stateRef.current.icuId && stateRef.current.icuKey) {
+        void autoPushPlanToIntervals(stateRef.current, bDate ? [bDate] : []).catch(() => {});
+      }
       setOpenModal(null);
       setActiveWorkoutRef(null);
-      showToast(mode === 'rebuild' ? '已取消 B 賽並重算未來週期' : '已移除 B 賽卡片');
+      showToast(mode === 'restore' ? '已取消 B 級賽事，該週已還原正常課表' : '已取消 B 級賽事，當天改為休跑');
     },
-    [updateState, showToast]
+    [activeWorkoutRef, updateState, showToast]
   );
+
+  const clearBRaceFromPlan = useCallback(() => {
+    const prevDate = stateRef.current.bRaceDate;
+    updateState(
+      (d) => {
+        d.bRace = '';
+        d.bRaceDate = '';
+        if (prevDate && Array.isArray(d.restOverrideDates)) {
+          d.restOverrideDates = d.restOverrideDates.filter((dt) => dt !== prevDate);
+        }
+        if (d.weeks?.length) {
+          rebuildFutureKeepingCompleted(d);
+          applyWeeklyCoachSettlement(d);
+          d.planDirty = false;
+        }
+      },
+      { markCloudDirty: true }
+    );
+    if (stateRef.current.icuId && stateRef.current.icuKey) {
+      void autoPushPlanToIntervals(stateRef.current, prevDate ? [prevDate] : []).catch(() => {});
+    }
+    showToast('已清除 B 級賽事並還原該週課表');
+  }, [updateState, showToast]);
 
   const acceptChatProposal = useCallback(
     (propId: string) => {
@@ -481,7 +562,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const saveReorderedWeek = useCallback(
-    (wIdx: number, reordered: WorkoutItem[]) => {
+    (wIdx: number, reordered: WorkoutItem[], vacatedDates: string[] = []) => {
       updateState(
         (d) => {
           const w = d.weeks?.[wIdx];
@@ -492,10 +573,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         { markCloudDirty: true }
       );
       if (stateRef.current.icuId && stateRef.current.icuKey) {
-        void autoPushPlanToIntervals(stateRef.current).catch(() => {});
+        void autoPushPlanToIntervals(stateRef.current, vacatedDates).catch(() => {});
       }
       setOpenModal(null);
-      showToast('已儲存本週排課順序');
+      showToast(
+        stateRef.current.icuId && stateRef.current.icuKey
+          ? '已儲存課表日期調換並同步手錶'
+          : '已儲存本週排課順序'
+      );
     },
     [updateState, showToast]
   );
@@ -604,6 +689,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const merged = applyCloudBundleToLocal(cloneState(stateRef.current), bundle);
+        autoLinkRunCoachActivities(merged);
         commitState(merged);
         setSyncStatus('ok');
         setSyncLabel(`雲端 v${merged.cloudBaseRev}`);
@@ -616,6 +702,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [commitState, showToast]
   );
+
+  // Foreground & startup auto-sync (matching original index_bb3c773e.html)
+  useEffect(() => {
+    const checkCloud = () => {
+      const st = stateRef.current;
+      if (!st.ghToken || !st.ghGistId) return;
+      const now = Date.now();
+      if (now - lastCloudCheckMsRef.current < 25000) return;
+      lastCloudCheckMsRef.current = now;
+      void pullFromGitHubGist(st)
+        .then((bundle) => {
+          if (!bundle) return;
+          const cur = stateRef.current;
+          const cloudRev = bundle.core.rev || 0;
+          if (!cur.weeks?.length) {
+            const merged = applyCloudBundleToLocal(cloneState(cur), bundle);
+            autoLinkRunCoachActivities(merged);
+            commitState(merged);
+            setSyncStatus('ok');
+            setSyncLabel(`雲端 v${merged.cloudBaseRev}`);
+          } else if (cloudRev > (cur.cloudBaseRev || 0) && cur.cloudDirty) {
+            setPendingConflictBundle(bundle);
+            setOpenModal('cloudConflict');
+          } else if (cloudRev > (cur.cloudBaseRev || 0)) {
+            const merged = applyCloudBundleToLocal(cloneState(cur), bundle);
+            autoLinkRunCoachActivities(merged);
+            commitState(merged);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const checkIcu = () => {
+      const st = stateRef.current;
+      if (!st.icuId || !st.icuKey) return;
+      const elapsed = Date.now() - (st.lastIcuSyncMs || 0);
+      if (elapsed > 30 * 60 * 1000) {
+        void syncFromIcu(true);
+      }
+    };
+
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        checkCloud();
+        checkIcu();
+      }
+    };
+
+    checkCloud();
+    checkIcu();
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [commitState, syncFromIcu]);
 
   const connectCloud = useCallback(async () => {
     try {
@@ -686,6 +825,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updateState((d) => {
         Object.assign(d, payload);
         normalizeRunDaysState(d);
+        refreshPlanMetadata(d);
       });
       showToast('已匯入備份（本機金鑰未受覆蓋）');
     },
@@ -807,6 +947,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         undoProposal,
         deleteWorkout,
         confirmCancelBRace,
+        clearBRaceFromPlan,
         acceptChatProposal,
         dismissChatProposal,
         saveReorderedWeek,

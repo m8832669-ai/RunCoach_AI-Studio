@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  chooseBestPaceResult,
   computeEFStats,
   computeHRZones,
   computePacesFromActivities,
@@ -11,6 +12,7 @@ import {
   findBestWindowInStreams,
   getDerivedMarathonPaceAndDur,
   getPlanPaceSet,
+  pickStreamTargetRuns,
   verifyPaceLadderMonotonic,
 } from '../core/runnerProfile';
 import type { RunActivity, WellnessState } from '../types';
@@ -150,4 +152,55 @@ test('elite speed compression and monotonic pace ladder hold under tight inputs'
     '2026-12-24'
   );
   assert.equal(verifyPaceLadderMonotonic(narrowLadder), true);
+});
+
+test('pickStreamTargetRuns includes older fast outdoor runs and skips indoor/short runs', () => {
+  const runs: RunActivity[] = [
+    { id: 'fast-old', date: '2026-10-10', distKm: 10, durationMin: 45, isIndoor: false },
+    { id: 'indoor-fast', date: '2026-12-20', distKm: 10, durationMin: 40, isIndoor: true },
+    { id: 'short-fast', date: '2026-12-21', distKm: 3, durationMin: 12, isIndoor: false },
+    { id: 'r1', date: '2026-12-10', distKm: 8, durationMin: 52, isIndoor: false },
+    { id: 'r2', date: '2026-12-12', distKm: 8, durationMin: 53, isIndoor: false },
+    { id: 'r3', date: '2026-12-15', distKm: 8, durationMin: 51, isIndoor: false },
+    { id: 'r4', date: '2026-12-18', distKm: 8, durationMin: 50, isIndoor: false },
+    { id: 'r5', date: '2026-12-22', distKm: 8, durationMin: 49, isIndoor: false },
+    { id: 'r6', date: '2026-12-23', distKm: 8, durationMin: 48, isIndoor: false },
+  ];
+  const picked = pickStreamTargetRuns(runs, 6);
+  const ids = picked.map((r) => r.id);
+  assert.equal(picked.length, 6);
+  assert.equal(new Set(ids).size, 6);
+  assert.ok(ids.includes('fast-old'));
+  assert.ok(ids.includes('r6'));
+  assert.ok(!ids.includes('indoor-fast'));
+  assert.ok(!ids.includes('short-fast'));
+});
+
+test('chooseBestPaceResult prefers high-conf stream, keeps direct EF x LTHR over low-conf stream, and prefers stream over T3', () => {
+  const efRes = computePacesFromActivities(
+    [
+      { id: '1', date: '2026-12-20', distKm: 10, durationMin: 55, avgHR: 145, isIndoor: false },
+      { id: '2', date: '2026-12-22', distKm: 8, durationMin: 42, avgHR: 150, isIndoor: false },
+    ],
+    null,
+    170
+  );
+  const highStream = { z2: '5:30', t: '4:30', v: '4:05', source: 'stream high', confidence: 'high' as const };
+  const lowStream = { z2: '6:10', t: '5:00', v: '4:32', source: 'stream low', confidence: 'low' as const };
+
+  const pickedHigh = chooseBestPaceResult(efRes, highStream);
+  assert.equal(pickedHigh.paces?.source, 'stream high');
+  assert.equal(pickedHigh.trace.chosenTier, 'STREAM_WINDOW');
+
+  const keptEf = chooseBestPaceResult(efRes, lowStream);
+  assert.equal(keptEf.trace.chosenTier, 'T2_EF_LTHR');
+
+  const t3Res = computePacesFromActivities(
+    [{ id: '1', date: '2026-12-20', distKm: 10, durationMin: 55, isIndoor: false }],
+    null,
+    null
+  );
+  const pickedLowOverT3 = chooseBestPaceResult(t3Res, lowStream);
+  assert.equal(pickedLowOverT3.paces?.source, 'stream low');
+  assert.equal(pickedLowOverT3.trace.chosenTier, 'STREAM_WINDOW');
 });

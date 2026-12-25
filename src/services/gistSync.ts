@@ -1,5 +1,6 @@
 import type { ActivityArchiveEntry, AppState, CloudBundle, PastPlanEntry, ReviewCacheEntry } from '../types';
 import { APP_VERSION, GIST_DESC_MARKER } from '../core/constants';
+import { refreshPlanMetadata } from '../core/scheduler';
 import { scanPayloadForSecrets } from '../core/security';
 import { fetchWithTimeout } from './gemini';
 
@@ -177,7 +178,7 @@ export function applyCloudBundleToLocal(st: AppState, bundle: CloudBundle): AppS
   const c = bundle.core;
   const prof = (c.profile || {}) as Partial<AppState>;
   const plan = (c.plan || {}) as Partial<AppState>;
-  return {
+  return refreshPlanMetadata({
     ...st,
     // 本機金鑰永遠不受雲端覆蓋
     ghToken: st.ghToken,
@@ -228,7 +229,7 @@ export function applyCloudBundleToLocal(st: AppState, bundle: CloudBundle): AppS
     cloudDirty: false,
     cloudLastSync: new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' }),
     cloudLastError: '',
-  };
+  });
 }
 
 export async function connectGitHubGist(st: AppState): Promise<{ gistId: string; foundExisting: boolean; bundle: CloudBundle | null }> {
