@@ -269,3 +269,51 @@ test('42.2km B-race taper stays monotonic and rebuild preserves selected future 
   rebuildFutureKeepingCompleted(st, { todayIso: '2026-12-22' });
   assert.equal(st.selectedWeekIdx, 6);
 });
+
+test('base phase diversifies aerobic pool, keeps paces between easySec and mpSec, alternates lr_steady/lr_progression, and places easy_strides before long run', () => {
+  const st = makeBaseState('FM', 24, ['週一', '週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '45';
+  st.initLongRun = '14';
+  const paces = getPlanPaceSet(st);
+  const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' });
+  const baseWeeks = weeks.filter((w) => w.phaseKey === 'base');
+  assert.ok(baseWeeks.length >= 6);
+
+  const roles = new Set<string>();
+  let lrSteady = 0;
+  let lrProg = 0;
+  let stridesOnSat = 0;
+  let stridesTotal = 0;
+
+  for (const w of baseWeeks) {
+    for (const wo of w.workouts) {
+      if (wo.role) roles.add(wo.role);
+      if (wo.role === 'lr_steady') lrSteady++;
+      if (wo.role === 'lr_progression') lrProg++;
+      if (wo.role === 'fartlek_light') {
+        assert.ok(!wo.title?.includes('後期過渡'), `fartlek_light title should not claim late transition: ${wo.title}`);
+      }
+      if (wo.role === 'easy_strides') {
+        stridesTotal++;
+        if (wo.day === '週六') stridesOnSat++;
+      }
+      if (wo.role === 'steady_state' || wo.role === 'steady_state_light' || wo.role === 'lr_steady') {
+        const main = wo.steps?.find((x) => x.kind === 'main');
+        assert.ok(main?.paceSec && main.paceSec > paces.mpSec && main.paceSec < paces.easySec, `steady pace out of range: ${main?.paceSec}`);
+      }
+      if (wo.role === 'progression' || wo.role === 'progression_light' || wo.role === 'lr_progression') {
+        for (const s of wo.steps || []) {
+          if (s.kind === 'prog' && s.paceSec) {
+            assert.ok(s.paceSec > paces.mpSec && s.paceSec < paces.easySec, `base prog pace out of range: ${wo.role} ${s.paceSec}`);
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(roles.has('steady_state') || roles.has('steady_state_light'), 'should include steady_state');
+  assert.ok(roles.has('fartlek_medium') || roles.has('fartlek_light'), 'should include fartlek variety');
+  assert.ok(lrSteady >= 1 && lrProg >= 1, `should alternate lr_steady (${lrSteady}) and lr_progression (${lrProg})`);
+  assert.ok(stridesTotal > 0 && stridesOnSat === stridesTotal, `easy_strides should sit on Saturday before Sunday LR (${stridesOnSat}/${stridesTotal})`);
+});
+

@@ -40,7 +40,7 @@ export interface PhaseMapEntry {
 }
 
 const QUALITY_PURPOSE_BUCKETS: Record<string, string[]> = {
-  aerobic: ['progression_light', 'progression', 'fartlek_light'],
+  aerobic: ['progression_light', 'progression', 'steady_state_light', 'steady_state', 'fartlek_light', 'fartlek_medium'],
   threshold: ['sub_t_bridge', 'sub_threshold', 'cruise_intervals', 'tempo_short', 'tempo_lt', 'alternations_float'],
   ceiling: ['int_400', 'int_800', 'vo2max_bridge'],
   marathon: ['mp_micro_adapt', 'mp_adapt_short', 'mp_intervals', 'mp_adapt', 'taper_dual_sharpen', 'taper_mp_maintain', 'race_shakeout'],
@@ -134,7 +134,7 @@ export function getRoleBucket(role: string): string {
 
 export function getRolePaceZone(role: string): string {
   if (!role) return 'easy';
-  if (['progression_light', 'progression', 'fartlek_light', 'lr_progression'].includes(role)) return 'aerobic';
+  if (['progression_light', 'progression', 'steady_state_light', 'steady_state', 'fartlek_light', 'fartlek_medium', 'lr_progression', 'lr_steady'].includes(role)) return 'aerobic';
   if (['sub_t_bridge', 'sub_threshold', 'alternations_float', 'lr_build_subt'].includes(role)) return 'subt';
   if (['cruise_intervals', 'tempo_short', 'tempo_lt'].includes(role)) return 't';
   if (['int_400', 'int_800', 'vo2max_bridge'].includes(role)) return 'vo2';
@@ -159,7 +159,7 @@ export function getRolePaceZone(role: string): string {
 
 export function getLrIntensityTier(lrRole: string): number {
   if (!lrRole || lrRole === 'lr_pure' || lrRole === 'taper_medium_lr') return 0;
-  if (lrRole === 'lr_progression') return 1;
+  if (lrRole === 'lr_progression' || lrRole === 'lr_steady') return 1;
   if (lrRole === 'lr_build_subt') return 2;
   if (lrRole === 'lr_build_mp_bridge' || lrRole === 'lr_specific_mp' || lrRole === 'lr_specific_mp_light') return 3;
   return 0;
@@ -181,25 +181,25 @@ export function getWeekdayQualityBucketPlan(
     if (tier === 1) {
       return late
         ? [
-            { bucket: 'aerobic', roles: ['fartlek_light', 'progression_light'] },
+            { bucket: 'aerobic', roles: ['steady_state_light', 'fartlek_light', 'progression_light'] },
             { bucket: 'threshold', roles: ['sub_t_bridge'] },
           ]
-        : [{ bucket: 'aerobic', roles: ['progression_light', 'fartlek_light'] }];
+        : [{ bucket: 'aerobic', roles: ['steady_state_light', 'fartlek_light', 'progression_light'] }];
     }
     if (tier === 2) {
       return late
         ? [
             { bucket: 'threshold', roles: ['sub_t_bridge'] },
-            { bucket: 'aerobic', roles: ['fartlek_light', 'progression'] },
+            { bucket: 'aerobic', roles: ['fartlek_medium', 'steady_state', 'progression', 'fartlek_light'] },
           ]
-        : [{ bucket: 'aerobic', roles: ['progression', 'fartlek_light'] }];
+        : [{ bucket: 'aerobic', roles: ['steady_state', 'fartlek_light', 'progression', 'fartlek_medium'] }];
     }
     return late
       ? [
           { bucket: 'threshold', roles: ['sub_t_bridge', 'alternations_float'] },
-          { bucket: 'aerobic', roles: ['fartlek_light', 'progression'] },
+          { bucket: 'aerobic', roles: ['fartlek_medium', 'steady_state', 'progression', 'fartlek_light'] },
         ]
-      : [{ bucket: 'aerobic', roles: ['progression', 'fartlek_light'] }];
+      : [{ bucket: 'aerobic', roles: ['steady_state', 'fartlek_medium', 'progression', 'fartlek_light'] }];
   }
 
   if (phase === 'build') {
@@ -208,10 +208,10 @@ export function getWeekdayQualityBucketPlan(
         ? [
             { bucket: 'marathon', roles: ['mp_micro_adapt'] },
             { bucket: 'threshold', roles: ['sub_t_bridge', 'tempo_short'] },
-            { bucket: 'aerobic', roles: ['progression'] },
+            { bucket: 'aerobic', roles: ['steady_state_light', 'progression'] },
           ]
         : [
-            { bucket: 'aerobic', roles: ['progression'] },
+            { bucket: 'aerobic', roles: ['steady_state_light', 'progression'] },
             { bucket: 'threshold', roles: ['sub_t_bridge', 'tempo_short'] },
           ];
     }
@@ -356,12 +356,16 @@ export function getWeekendLongRunType(
   phase: PhaseKey,
   late: boolean,
   isQualityLrWeek: boolean,
-  isDeload: boolean
+  isDeload: boolean,
+  baseQualityLrIdx = 0
 ): string {
   if (phase === 'race') return 'race_day';
   if (phase === 'taper') return 'taper_medium_lr';
   if (isDeload || !isQualityLrWeek) return 'lr_pure';
-  if (phase === 'base') return tier >= 2 ? 'lr_progression' : 'lr_pure';
+  if (phase === 'base') {
+    if (tier < 2) return 'lr_pure';
+    return baseQualityLrIdx % 2 === 0 ? 'lr_steady' : 'lr_progression';
+  }
   if (phase === 'build') {
     if (tier === 1) return late ? 'lr_progression' : 'lr_pure';
     return late ? 'lr_build_mp_bridge' : 'lr_build_subt';
@@ -1106,22 +1110,31 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
     let qualMin = 0;
 
     if (role === 'lr_progression') {
-      title = '長跑後段漸加速（4 段）';
-      mainP = paces.mpSec;
+      const isBaseProg = phase === 'base';
+      title = isBaseProg ? '長跑後段漸加速（基礎 4 段）' : '長跑後段漸加速（4 段）';
+      const pcts = isBaseProg ? [88, 91, 94, 97] : [88, 92, 96, 100];
+      const stepPaces = pcts.map((pct, i) => {
+        const raw = paceAtPctMP(paces.mpSec, pct);
+        return isBaseProg ? Math.max(paces.mpSec + 4, Math.min(paces.easySec - 3 - i * 2, raw)) : raw;
+      });
+      mainP = stepPaces[stepPaces.length - 1];
       const maxProgMin = Math.min(pSpec.lrProgCap || 35, Math.round(estTotalMin * 0.25));
       const progMin = Math.max(16, maxProgMin);
-      qualMin = Math.round(progMin * 0.65);
-      const avgProgPace = paceAtPctMP(paces.mpSec, 94);
+      qualMin = Math.round(progMin * (isBaseProg ? 0.5 : 0.65));
+      const avgProgPace = stepPaces.reduce((a, b) => a + b, 0) / stepPaces.length;
       const progKm = Math.min(usableKm * 0.45, +((progMin * 60) / avgProgPace).toFixed(1));
       const segKm = Math.max(1.0, +(progKm / 4).toFixed(1));
       const baseKm = Math.max(3.0, +(usableKm - segKm * 4).toFixed(1));
-      const pcts = [88, 92, 96, 100];
-      const labels = ['有氧巡航', '穩態有氧', '準馬配壓迫', '目標馬配'];
-      lead = '前段有氧打底後，分 4 段依 88% → 92% → 96% → 100% MP 階梯加速，訓練後段疲勞抗性。';
+      const labels = isBaseProg
+        ? ['有氧微提速', '穩定有氧', '穩態有氧', '準馬配（不衝 MP）']
+        : ['有氧巡航', '穩態有氧', '準馬配壓迫', '目標馬配'];
+      lead = isBaseProg
+        ? '前段有氧打底後，分 4 段依 88% → 91% → 94% → 97% MP 溫和階梯提速，基礎期不提前衝到目標馬配。'
+        : '前段有氧打底後，分 4 段依 88% → 92% → 96% → 100% MP 階梯加速，訓練後段疲勞抗性。';
       steps = [
         { kind: 'warmup', label: `${baseKm} km 有氧巡航（兼暖身）`, paceSec: paces.easySec },
         ...pcts.map((pct, i) => {
-          const pSec = paceAtPctMP(paces.mpSec, pct);
+          const pSec = stepPaces[i];
           const sMin = Math.max(4, Math.round((segKm * pSec) / 60));
           return {
             kind: 'prog' as const,
@@ -1134,6 +1147,21 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
             note: labels[i],
           };
         }),
+        { kind: 'cooldown', label: '10 分鐘收操', paceSec: paces.recSec },
+      ];
+    } else if (role === 'lr_steady') {
+      title = '核心長跑：後段穩態有氧';
+      const steadyRaw = paceAtPctMP(paces.mpSec, 90);
+      mainP = Math.max(paces.mpSec + 10, Math.min(paces.easySec - 8, steadyRaw));
+      const capMin = Math.min(pSpec.lrProgCap || 35, Math.round(estTotalMin * 0.28));
+      const steadyMin = Math.max(15, capMin);
+      const sKm = +Math.min(usableKm * 0.38, (steadyMin * 60) / mainP).toFixed(1);
+      const eKm = Math.max(3.0, +(usableKm - sKm).toFixed(1));
+      qualMin = Math.max(10, Math.round(((sKm * mainP) / 60) * 0.5));
+      lead = '前段穩定 Zone 2 有氧打底，後段切入有氧穩態（約 90% MP、快於輕鬆跑且慢於馬配）維持均速。';
+      steps = [
+        { kind: 'warmup', label: `${eKm} km 有氧打底（兼暖身）`, paceSec: paces.easySec },
+        { kind: 'main', duration: `${sKm} km`, paceSec: mainP, note: '穩定維持有氧穩態配速，不衝到目標馬配' },
         { kind: 'cooldown', label: '10 分鐘收操', paceSec: paces.recSec },
       ];
     } else if (role === 'lr_build_subt') {
@@ -1237,27 +1265,62 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
   let cdMin = 8;
 
   if (role === 'progression' || role === 'progression_light') {
-    title = role === 'progression_light' ? '漸進加速跑（輕量 · 3 段）' : '漸進加速跑（3 段）';
+    const isBaseProg = phase === 'base';
+    title =
+      role === 'progression_light'
+        ? isBaseProg
+          ? '漸進加速跑（基礎輕量 · 3 段）'
+          : '漸進加速跑（輕量 · 3 段）'
+        : isBaseProg
+          ? '漸進加速跑（基礎 · 3 段）'
+          : '漸進加速跑（3 段）';
     const desired = Math.round(((role === 'progression_light' ? 24 : 30) + Math.min(3, extIdx) * 4) * sc);
-    const c = calcTripleCappedWork(pSpec.maCapMin, pSpec.maCapKm, pSpec.maPct, paces.mpSec, weekRefKm, 0, qCapMin, desired);
+    const pcts = isBaseProg ? [88, 92, 96] : [90, 95, 100];
+    const stepPaces = pcts.map((pct, i) => {
+      const raw = paceAtPctMP(paces.mpSec, pct);
+      return isBaseProg ? Math.max(paces.mpSec + 6, Math.min(paces.easySec - 4 - i * 3, raw)) : raw;
+    });
+    const c = calcTripleCappedWork(pSpec.maCapMin, pSpec.maCapKm, pSpec.maPct, stepPaces[stepPaces.length - 1], weekRefKm, 0, qCapMin, desired);
     const seg = Math.max(6, Math.floor(c.workMin / 3));
     wuMin = c.wu;
     cdMin = c.cd;
-    qualWorkMin = Math.round(seg * 2);
-    mainP = paces.mpSec;
-    lead = `${wuMin} 分鐘暖身後分 3 段依 90% → 95% → 100% MP 階梯加速，每段維持穩態再換檔。`;
-    mainSteps = [90, 95, 100].map((pct, i) => ({
+    qualWorkMin = Math.round(seg * (isBaseProg ? 1.5 : 2));
+    mainP = stepPaces[stepPaces.length - 1];
+    lead = isBaseProg
+      ? `${wuMin} 分鐘暖身後分 3 段依 88% → 92% → 96% MP 溫和階梯提速，基礎期避免過早衝到目標馬配。`
+      : `${wuMin} 分鐘暖身後分 3 段依 90% → 95% → 100% MP 階梯加速，每段維持穩態再換檔。`;
+    mainSteps = pcts.map((pct, i) => ({
       kind: 'prog' as const,
       progIdx: i + 1,
       pctMP: pct,
       stepTitle: `漸加速 第 ${i + 1} 段（${pct}% MP）`,
       duration: `${seg} 分鐘`,
       icuDur: `${seg}m`,
-      paceSec: paceAtPctMP(paces.mpSec, pct),
-      note: ['穩定有氧', '中強有氧', '目標馬配'][i],
+      paceSec: stepPaces[i],
+      note: isBaseProg ? ['有氧微提速', '穩定有氧', '準馬配穩態'][i] : ['穩定有氧', '中強有氧', '目標馬配'][i],
     }));
+  } else if (role === 'steady_state' || role === 'steady_state_light') {
+    const isLight = role === 'steady_state_light';
+    title = isLight ? '穩態有氧跑（輕量）' : '穩態有氧跑（Steady State）';
+    const steadyRaw = paceAtPctMP(paces.mpSec, isLight ? 89 : 91);
+    mainP = Math.max(paces.mpSec + 10, Math.min(paces.easySec - 8, steadyRaw));
+    const desired = Math.round(((isLight ? 20 : 26) + Math.min(3, extIdx) * 4) * sc);
+    const c = calcTripleCappedWork(pSpec.maCapMin, pSpec.maCapKm, pSpec.maPct, mainP, weekRefKm, 0, qCapMin, desired);
+    const workMin = Math.max(14, c.workMin);
+    wuMin = c.wu;
+    cdMin = c.cd;
+    qualWorkMin = Math.round(workMin * 0.5);
+    lead = `${wuMin} 分鐘暖身後穩定巡航有氧穩態配速（約 ${isLight ? 89 : 91}% MP、快於輕鬆跑且慢於馬配），建立有氧耐久度。`;
+    mainSteps = [
+      {
+        kind: 'main',
+        duration: `${workMin} 分鐘`,
+        paceSec: mainP,
+        note: '維持均勻呼吸與步頻，不衝刺',
+      },
+    ];
   } else if (role === 'fartlek_light') {
-    title = '輕量 Fartlek [後期過渡]';
+    title = '輕量 Fartlek（1 分快 / 1 分慢）';
     const maxReps = Math.max(6, Math.floor((qCapMin - 20) / 2));
     const reps = Math.max(6, Math.min(maxReps, Math.round((8 + Math.min(3, extIdx) * 2) * sc)));
     const wc = getDynamicWarmupCooldown(reps * 2);
@@ -1273,7 +1336,27 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
         restDur: '1 分鐘輕鬆慢跑 (1:1)',
         restPaceSec: paces.easySec,
         paceSec: paces.subTSec,
-        note: '無痛銜接建構期節奏',
+        note: '平順切換快慢節奏，喚醒步頻與跑感',
+      },
+    ];
+  } else if (role === 'fartlek_medium') {
+    title = '中段節奏 Fartlek（2 分快 / 2 分慢）';
+    const maxReps = Math.max(4, Math.floor((qCapMin - 20) / 4));
+    const reps = Math.max(4, Math.min(maxReps, Math.round((5 + Math.min(2, extIdx)) * sc)));
+    const wc = getDynamicWarmupCooldown(reps * 4);
+    wuMin = wc.wu;
+    cdMin = wc.cd;
+    qualWorkMin = reps * 2;
+    mainP = Math.max(paces.mpSec, Math.min(paces.easySec - 12, paces.subTSpecSec));
+    mainSteps = [
+      {
+        kind: 'interval',
+        repeat: reps,
+        workDur: '2 分鐘節奏快跑',
+        restDur: '2 分鐘輕鬆慢跑 (1:1)',
+        restPaceSec: paces.easySec,
+        paceSec: mainP,
+        note: '穩定控制呼吸，無痛銜接建構期節奏',
       },
     ];
   } else if (role === 'sub_t_bridge' || role === 'sub_threshold') {
@@ -1746,6 +1829,7 @@ export function buildTrainingPlan(
   let lastWeekdayQ: string | null = null;
   let lastBucket: string | null = null;
   let qualityLrToggle = 0;
+  let baseQualityLrCount = 0;
   let weeksSinceDeload = 0;
 
   const weeks: TrainingWeek[] = [];
@@ -1870,7 +1954,10 @@ export function buildTrainingPlan(
         ? 'race_day'
         : hasBRace && effLrSlot === bRaceDayMonIdx
           ? 'b_race'
-          : getWeekendLongRunType(tier, phase, late, isQualityLrWeek, isDeload);
+          : getWeekendLongRunType(tier, phase, late, isQualityLrWeek, isDeload, baseQualityLrCount);
+    if (phase === 'base' && isQualityLrWeek && (lrRole === 'lr_steady' || lrRole === 'lr_progression')) {
+      baseQualityLrCount++;
+    }
     if (lrLockedByBRace && lrRole !== 'race_day' && lrRole !== 'b_race') {
       lrRole = 'lr_pure';
       weekLrKm = Math.min(weekLrKm, +(lastNormalPeakLrKm * 0.75).toFixed(1));
@@ -1977,18 +2064,31 @@ export function buildTrainingPlan(
       finalChosenQ.push(s);
     });
 
-    let stridesAssigned = false;
+    const dayBeforeLr = (effLrSlot + 6) % 7;
+    const candidateStrides = remSlots.filter((s) => {
+      if (slotRoles[s]) return false;
+      const sDate = addDays(weekStart, s);
+      return !isDateInBRaceLock(sDate) && !isRaceWeek;
+    });
+    const stridesSlot = candidateStrides.includes(dayBeforeLr)
+      ? dayBeforeLr
+      : candidateStrides.length
+        ? [...candidateStrides].sort((a, b) => {
+            const distA = (effLrSlot - a + 7) % 7;
+            const distB = (effLrSlot - b + 7) % 7;
+            // 避免長跑隔天（距離=6）優先排在長跑前 1~2 天
+            const scoreA = distA === 6 ? 99 : distA;
+            const scoreB = distB === 6 ? 99 : distB;
+            return scoreA - scoreB;
+          })[0]
+        : -1;
     remSlots.forEach((s) => {
       if (!slotRoles[s]) {
         const sDate = addDays(weekStart, s);
         if (isDateInBRaceLock(sDate)) slotRoles[s] = 'post_race_easy';
         else if (isRaceWeek) slotRoles[s] = 'race_easy';
-        else if (!stridesAssigned) {
-          slotRoles[s] = 'easy_strides';
-          stridesAssigned = true;
-        } else {
-          slotRoles[s] = 'easy_pure';
-        }
+        else if (s === stridesSlot) slotRoles[s] = 'easy_strides';
+        else slotRoles[s] = 'easy_pure';
       }
     });
 
