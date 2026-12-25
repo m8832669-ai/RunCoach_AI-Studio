@@ -433,13 +433,9 @@ export function MeSettingsModal() {
   };
 
   const handleTestGemini = async () => {
-    if (!state.geminiKey) {
-      showToast('請先填入 Gemini API Key');
-      return;
-    }
     setTestingAi(true);
     try {
-      const list = await discoverGeminiModels(state.geminiKey);
+      const list = await discoverGeminiModels();
       setModels(list);
       const res = await callGemini(state, '請僅回覆「RunCoach 連線正常」七個字。');
       updateState((d) => {
@@ -495,7 +491,7 @@ export function MeSettingsModal() {
         {/* Gemini */}
         <div className="rounded-2xl border border-white/10 bg-[#11161e] p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-extrabold text-slate-100">Gemini AI 教練</h3>
+            <h3 className="text-sm font-extrabold text-slate-100">AI 教練服務</h3>
             <button
               type="button"
               disabled={testingAi}
@@ -505,35 +501,28 @@ export function MeSettingsModal() {
               <Sparkles className="w-3.5 h-3.5" /> {testingAi ? '測試中…' : '測試連線'}
             </button>
           </div>
-          <SecretInput
-            id="msGeminiKey"
-            label="Gemini API Key（僅存本機）"
-            value={state.geminiKey}
-            error={secretErrs.geminiKey}
-            onChange={(v) => handleSecret('geminiKey', v)}
-            onClear={() => clearSecretField('geminiKey')}
-          />
+          <p className="text-xs text-slate-400 leading-relaxed">
+            AI 教練已改由伺服器統一連線，開啟程式即可直接使用跑前戰術、跑後講評、週期回顧與教練對話。
+          </p>
           <div>
             <label htmlFor="msGeminiModel" className="block text-xs font-semibold text-slate-400 mb-1">
               偏好模型（選填）
             </label>
-            <input
+            <select
               id="msGeminiModel"
-              list="geminiModelOpts"
-              value={state.geminiPreferredModel}
+              value={state.geminiPreferredModel || ''}
               onChange={(e) =>
                 updateState((d) => {
-                  d.geminiPreferredModel = e.target.value.trim();
+                  d.geminiPreferredModel = e.target.value;
                 })
               }
-              placeholder="自動選擇最新可用模型"
               className="w-full h-10 rounded-xl bg-[#171e29] border border-white/15 px-3 text-xs text-slate-100"
-            />
-            <datalist id="geminiModelOpts">
-              {models.map((m) => (
-                <option key={m} value={m} />
+            >
+              <option value="">自動選擇預設模型（gemini-helium）</option>
+              {(models.length ? models : ['gemini-helium', 'gemini-3.5-flash-lite']).map((m) => (
+                <option key={m} value={m}>{m}</option>
               ))}
-            </datalist>
+            </select>
           </div>
         </div>
 
@@ -632,7 +621,7 @@ export function MeSettingsModal() {
             </button>
           </div>
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            所有 API 金鑰與 Token 皆僅存於本機 <code className="text-slate-400">rc_local_secrets</code>，匯出 JSON 與推送 Private Gist 時會自動過濾剝除。
+            個人外部帳號 Token（Intervals.icu、GitHub Gist）僅存於本機 <code className="text-slate-400">rc_local_secrets</code>，匯出 JSON 與推送 Private Gist 時會自動過濾剝除。
           </p>
         </div>
       </div>
@@ -735,10 +724,6 @@ export function ReviewModal() {
   const hrTotal = stNow.hrZones ? stNow.hrZones.reduce((s, n) => s + n, 0) : 0;
 
   const handleGenReview = async () => {
-    if (!state.geminiKey) {
-      showToast('請先於設定填入 Gemini API 金鑰');
-      return;
-    }
     setAiBusy(true);
     try {
       const prompt = buildReviewPrompt({ st: state, type, periodId, stNow, stPrev, isMtd, startDate, endDate });

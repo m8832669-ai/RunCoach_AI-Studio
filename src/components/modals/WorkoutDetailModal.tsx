@@ -339,10 +339,6 @@ export function WorkoutDetailModal() {
   };
 
   const handleRunPreAI = async () => {
-    if (!state.geminiKey) {
-      showToast('請先於「我 → 設定」填入 Gemini API 金鑰');
-      return;
-    }
     const seq = openSeqRef.current;
     setAiPreLoading(true);
     try {
@@ -376,10 +372,6 @@ export function WorkoutDetailModal() {
   };
 
   const handleRunPostAI = async () => {
-    if (!state.geminiKey) {
-      showToast('請先於「我 → 設定」填入 Gemini API 金鑰');
-      return;
-    }
     const seq = openSeqRef.current;
     setAiPostLoading(true);
     try {

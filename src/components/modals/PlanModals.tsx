@@ -213,14 +213,6 @@ export function OnboardingModal() {
                     onClear={() => clearSecretField('icuKey')}
                   />
                 </div>
-                <SecretInput
-                  id="obGeminiKey"
-                  label="Gemini API Key"
-                  value={state.geminiKey}
-                  error={secretErrs.geminiKey}
-                  onChange={(v) => handleSecretChange('geminiKey', v)}
-                  onClear={() => clearSecretField('geminiKey')}
-                />
                 <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-slate-400">已有 Private Gist 雲端備份？</span>
                   <button

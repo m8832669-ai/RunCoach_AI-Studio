@@ -16,7 +16,7 @@ interface SpeechRecLike {
 }
 
 export function ChatModal() {
-  const { state, updateState, setOpenModal, acceptChatProposal, dismissChatProposal, showToast } = useApp();
+  const { state, updateState, setOpenModal, acceptChatProposal, dismissChatProposal } = useApp();
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
@@ -60,10 +60,6 @@ export function ChatModal() {
   const handleSend = async (customText?: string) => {
     const text = (customText ?? input).trim();
     if (!text || busy) return;
-    if (!state.geminiKey) {
-      showToast('請先於「設定」填入 Gemini API 金鑰');
-      return;
-    }
     setInput('');
     setBusy(true);
     updateState((d) => {
