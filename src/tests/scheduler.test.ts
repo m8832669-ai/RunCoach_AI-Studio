@@ -52,8 +52,10 @@ test('buildTrainingPlan respects triple long run caps and 80/20 Z3+ <= 25%', () 
           const totMin = w.workouts.reduce((s, x) => s + x.durationMin, 0) || 1;
           const qMin = w.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
           const hiMin = w.workouts.reduce((s, x) => s + getWorkoutHighIntensityMin(x, paces), 0);
-          const maxTotal = w.workouts.length <= 3 ? 0.325 : 0.255;
-          assert.ok(hiMin / totMin <= 0.205, `T/VO2 too high (${((hiMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
+          const isLow = w.workouts.length <= 3;
+          const maxTotal = isLow ? 0.325 : w.phaseKey === 'specific' ? 0.285 : 0.255;
+          const maxHi = isLow ? 0.155 : 0.105;
+          assert.ok(hiMin / totMin <= maxHi, `T/VO2 too high (${((hiMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
           assert.ok(qMin / totMin <= maxTotal, `Total Q too high (${((qMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
         }
       }
@@ -415,3 +417,33 @@ test('progression runs space paces evenly inside runner easy-to-MP span and wave
   }
   assert.ok(deloadCount >= 2, `expected at least 2 deload weeks, got ${deloadCount}`);
 });
+
+test('pre-LR aerobic WU/CD padding unlocks 4-day 55km FM progression while 3-day keeps capacity warning', () => {
+  const mk55 = (days: string[]) => {
+    const st = makeBaseState('FM', 16, days, 'balanced');
+    st.initMileage = '55';
+    st.initLongRun = '20';
+    st.paces = { z2: '6:50', t: '5:35', v: '5:05', source: 'test' };
+    return st;
+  };
+
+  const st4 = mk55(['週二', '週四', '週六', '週日']);
+  const wks4 = buildTrainingPlan(st4, { isFreshCreate: false, todayIso: '2026-12-25' });
+  const peak4 = Math.max(...wks4.filter((w) => w.phaseKey !== 'taper' && w.phaseKey !== 'race' && !w.isDeload).map((w) => w.plannedKm));
+  assert.ok(peak4 >= 55, `4-day slow FM 55k peak should reach >= 55km after aerobic WU/CD padding, got ${peak4}`);
+  for (const w of wks4) {
+    for (const wo of w.workouts) {
+      if (wo.type === 'quality' && wo.steps?.length) {
+        assert.ok(wo.durationMin <= 92, `padded quality workout exceeded qCapMin: ${wo.durationMin}m`);
+        const wuM = wo.steps.find((s) => s.kind === 'warmup')?.label?.match(/^(\d+)\s*分鐘/);
+        const leadM = wo.lead?.match(/^(\d+)\s*分鐘暖身後/);
+        if (wuM && leadM) assert.equal(wuM[1], leadM[1], `lead warmup mismatch on ${wo.date}`);
+      }
+    }
+  }
+
+  const st3 = mk55(['週二', '週四', '週日']);
+  buildTrainingPlan(st3, { isFreshCreate: false, todayIso: '2026-12-25' });
+  assert.ok(st3.planCapacityWarning && st3.planCapacityWarning.length > 0, '3-day 55k FM must still emit capacity warning');
+});
+

@@ -712,16 +712,18 @@ export function recomputeWeekLedgers(w: TrainingWeek, raceType: RaceType = 'FM')
   w.actualKm = +actualSum.toFixed(1);
 }
 
-export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanPaceSet) {
+export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanPaceSet, phase: PhaseKey = 'build') {
   if (!Array.isArray(workouts) || workouts.length < 2) return;
   const isLowFreq = workouts.length <= 3;
-  // 科學分層上限：
-  // 1. 真正高強度（T / VO2max）：無論每週跑幾天，一律嚴格 ≤ 20%
-  // 2. 總品質時間（含 MP / Sub-T 中強度）：4+ 天/週維持 ≤ 25%（80/20）；2–3 天/週採金字塔型彈性放寬至 ≤ 32%
-  const hiLimit = 0.2;
-  const hiTarget = 0.19;
-  const totalLimit = isLowFreq ? 0.32 : 0.248;
-  const totalTarget = isLowFreq ? 0.3 : 0.24;
+  // 週期化金字塔 TID（Filipas 2022 / Kenneally & Casado 2018）：
+  // - 2–3 天低頻率：堂數邏輯，總品質 ≤ 32%，真高強度（T/VO2）≤ 15%
+  // - 4+ 天基礎／建構／減量：金字塔型，總品質 ≤ 24.8%（Z1 ≥ 75%），真高強度 ≤ 10%
+  // - 4+ 天專項期（馬配／半馬專項）：專項金字塔，總品質 ≤ 28%（容許更多 MP/Sub-T Z2），真高強度 ≤ 10%
+  const isSpecific = phase === 'specific';
+  const hiLimit = isLowFreq ? 0.15 : 0.1;
+  const hiTarget = isLowFreq ? 0.14 : 0.09;
+  const totalLimit = isLowFreq ? 0.32 : isSpecific ? 0.28 : 0.248;
+  const totalTarget = isLowFreq ? 0.3 : isSpecific ? 0.265 : 0.235;
 
   const calcStats = () => {
     const totMin = workouts.reduce((s, x) => s + (x.durationMin || 0), 0) || 1;
@@ -1819,7 +1821,10 @@ export function buildTrainingPlan(
   monSlots.forEach((s) => {
     const r = tpl[s];
     if (r === 'long') return;
-    if (r === 'quality1' || r === 'quality2') otherDaysMaxKm += (ip.qCapMin * 60) / qRepPaceSec;
+    if (r === 'quality1' || r === 'quality2') {
+      // 真實品質課平均 km：受主課占比與 WU(≤22m)/CD(≤18m) 約束，約為 qCapMin 理論滿載的 0.85
+      otherDaysMaxKm += (ip.qCapMin * 0.85 * 60) / qRepPaceSec;
+    }
     else otherDaysMaxKm += (ip.easyMaxMin * 60) / paces.easySec;
   });
   const lrShareMaxKm = otherDaysMaxKm * (lrShareCap / Math.max(0.1, 1 - lrShareCap));
@@ -2340,6 +2345,73 @@ export function buildTrainingPlan(
       }
     }
 
+    // 解開向下連鎖鎖：若平日品質課因主課安全上限偏短、導致週量尚有缺口，
+    // 在計算長跑占比上限前，先把純有氧暖身（≤22分）／收操（≤18分）補進品質課（嚴格 ≤ qCapMin 與單次 +10% 上限），
+    // 完全不增加高強度作業量，反而提升 Z1 有氧比例並避免長跑被比例上限誤砍。
+    if (!isRaceWeek && !isTaper && !isDeload && !hasBRace && !weekHasBRaceLock && !isResidualNewW1 && finalChosenQ.length) {
+      let preQDeficit = +(weekTargetKm - weekLrKm - usedKm).toFixed(1);
+      if (preQDeficit > 1.0) {
+        let q1Dur = builtBySlot[finalChosenQ[0]]?.durationMin || ip.qCapMin;
+        finalChosenQ.forEach((s, qi) => {
+          if (preQDeficit <= 0.8) return;
+          const qWo = builtBySlot[s];
+          if (!qWo || !Array.isArray(qWo.steps)) return;
+          const qCapSingle = +(getMax30Single(qWo.date) * 1.1).toFixed(1);
+          const slotCap = qi === 0 ? ip.qCapMin : Math.min(ip.qCapMin, q1Dur);
+          const availMin = Math.max(0, slotCap - (qWo.durationMin || 0));
+          if (availMin < 4 || qWo.distKm >= qCapSingle - 0.5) return;
+          const wuStep = qWo.steps.find((x) => x.kind === 'warmup');
+          const cdStep = qWo.steps.find((x) => x.kind === 'cooldown');
+          const origWuLabel = wuStep?.label;
+          const origCdLabel = cdStep?.label;
+          const needMin = Math.round((preQDeficit * paces.easySec) / 60);
+          let remBudget = Math.min(availMin, Math.max(0, needMin));
+          let addMin = 0;
+          if (wuStep && wuStep.label && remBudget >= 2) {
+            const m = /(\d+)\s*分鐘/.exec(wuStep.label);
+            if (m && Number(m[1]) < 22) {
+              const inc = Math.min(22 - Number(m[1]), Math.ceil(remBudget * 0.55));
+              if (inc > 0) {
+                wuStep.label = `${Number(m[1]) + inc} 分鐘暖身`;
+                addMin += inc;
+                remBudget -= inc;
+              }
+            }
+          }
+          if (cdStep && cdStep.label && remBudget >= 2) {
+            const m = /(\d+)\s*分鐘/.exec(cdStep.label);
+            if (m && Number(m[1]) < 18) {
+              const inc = Math.min(18 - Number(m[1]), remBudget);
+              if (inc > 0) {
+                cdStep.label = `${Number(m[1]) + inc} 分鐘收操`;
+                addMin += inc;
+                remBudget -= inc;
+              }
+            }
+          }
+          if (addMin > 0) {
+            const prevKm = qWo.distKm;
+            const nextKm = calcStepsExactKm(qWo.steps, qWo.paceSec);
+            if (nextKm <= qCapSingle) {
+              qWo.distKm = nextKm;
+              qWo.durationMin = calcStepsExactMin(qWo.steps, qWo.paceSec);
+              const newWuM = wuStep?.label ? /(\d+)\s*分鐘/.exec(wuStep.label) : null;
+              if (newWuM && qWo.lead) {
+                qWo.lead = qWo.lead.replace(/^\d+\s*分鐘暖身後/, `${newWuM[1]} 分鐘暖身後`);
+              }
+              if (qi === 0) q1Dur = qWo.durationMin;
+              const delta = Math.max(0, +(qWo.distKm - prevKm).toFixed(1));
+              usedKm += delta;
+              preQDeficit = +(preQDeficit - delta).toFixed(1);
+            } else {
+              if (wuStep && origWuLabel !== undefined) wuStep.label = origWuLabel;
+              if (cdStep && origCdLabel !== undefined) cdStep.label = origCdLabel;
+            }
+          }
+        });
+      }
+    }
+
     const otherRealKm = usedKm;
     const shareKmCapThisWk = otherRealKm > 0 ? +(otherRealKm * (lrShareCap / Math.max(0.1, 1 - lrShareCap))).toFixed(1) : lrKmCap;
     const taperLrBudget = isTaper ? Math.max(5, +(weekTargetKm - otherRealKm).toFixed(1)) : lrKmCap;
@@ -2477,7 +2549,7 @@ export function buildTrainingPlan(
       else wo.priorityLabel = idx === 0 ? '主品質' : '次品質';
     });
 
-    if (!isRaceWeek && !hasBRace) enforceWeekly8020Guardrail(workouts, paces);
+    if (!isRaceWeek && !hasBRace) enforceWeekly8020Guardrail(workouts, paces, phase);
     if (w === 0 && workouts.length) workouts[0].featured = true;
 
     const plannedActualKm = +workouts.reduce((sum, x) => sum + (x.type === 'race' ? 0 : x.distKm), 0).toFixed(1);
