@@ -1,0 +1,18 @@
+{
+  "name": "RunCoach 智慧跑步教練",
+  "short_name": "RunCoach",
+  "description": "個人化馬拉松與半程馬拉松智慧訓練排課與 AI 教練分析工具",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#07090d",
+  "theme_color": "#07090d",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./assets/aistudio/Icon_60a4b231.JPEG",
+      "sizes": "1024x1024",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}

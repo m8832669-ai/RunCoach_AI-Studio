@@ -1,0 +1,6 @@
+{
+  "name": "RunCoach 智慧跑步教練",
+  "description": "個人化馬拉松與半程馬拉松智慧訓練程式，整合跑者程度與配速心率區間判別、科學排課引擎、Intervals.icu 深度數據分析、AI 教練講評與 GitHub Gist 跨裝置雲端同步。",
+  "requestFramePermissions": ["geolocation", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

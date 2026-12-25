@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { applyWeeklyCoachSettlement, clampCoachCalibration } from '../core/calibration';
+import { addDays } from '../core/dates';
+import { buildTrainingPlan, getWorkoutQualityWorkMin, rebuildFutureKeepingCompleted, recomputeWeekLedgers } from '../core/scheduler';
+import { emptyState } from '../services/storage';
+
+function makeBaseState(raceType: 'FM' | 'HM', weeksAhead: number, days: string[], intensity: 'steady' | 'balanced' | 'intense' = 'balanced') {
+  const st = emptyState();
+  st.raceType = raceType;
+  st.raceName = `${raceType} Test`;
+  st.raceDate = addDays('2026-12-24', weeksAhead * 7);
+  st.intensity = intensity;
+  st.runDays = days;
+  st.weekTemplate = undefined as unknown as typeof st.weekTemplate;
+  st.initMileage = raceType === 'HM' ? '30' : '45';
+  st.initLongRun = raceType === 'HM' ? '12' : '16';
+  st.paces = { z2: '6:00', t: '4:55', v: '4:28', source: 'test' };
+  return st;
+}
+
+test('buildTrainingPlan respects triple long run caps and 80/20 Z3+ <= 25%', () => {
+  for (const raceType of ['FM', 'HM'] as const) {
+    for (const days of [
+      ['週二', '週六', '週日'],
+      ['週二', '週四', '週六', '週日'],
+      ['週二', '週三', '週五', '週六', '週日'],
+    ]) {
+      for (const weeksAhead of [8, 16, 30]) {
+        const st = makeBaseState(raceType, weeksAhead, days, 'intense');
+        const weeks = buildTrainingPlan(st, { isFreshCreate: true, todayIso: '2026-12-24' });
+        assert.ok(weeks.length >= weeksAhead);
+        for (const w of weeks) {
+          if (w.phaseKey === 'race' || w.hasBRace) continue;
+          const lr = w.workouts.find((x) => x.type === 'long');
+          if (lr) {
+            assert.ok(lr.durationMin <= 166, `LR too long: ${lr.durationMin}m`);
+            assert.ok(lr.distKm <= (raceType === 'FM' ? 35.1 : 22.1), `LR too far: ${lr.distKm}km`);
+          }
+          const totMin = w.workouts.reduce((s, x) => s + x.durationMin, 0) || 1;
+          const qMin = w.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
+          assert.ok(qMin / totMin <= 0.255, `Z3+ too high (${((qMin / totMin) * 100).toFixed(1)}%) in W${w.weekNum} ${raceType} ${days.length}d ${weeksAhead}w`);
+        }
+      }
+    }
+  }
+});
+
+test('B-race forces next-day rest and post-race quality lock', () => {
+  const st = makeBaseState('FM', 14, ['週一', '週二', '週四', '週六', '週日']);
+  st.bRace = 'Half Tuneup';
+  st.bRaceDate = addDays('2026-12-24', 6 * 7 + 3); // Sunday
+  st.bRaceDist = '21.1';
+  const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-24' });
+  const nextDay = addDays(st.bRaceDate, 1);
+  const allWos = weeks.flatMap((w) => w.workouts);
+  assert.equal(allWos.some((wo) => wo.date === nextDay), false, 'B-race next day must be rest');
+  const lockWindow = allWos.filter((wo) => wo.date > st.bRaceDate && wo.date <= addDays(st.bRaceDate, 6));
+  assert.equal(lockWindow.some((wo) => wo.type === 'quality'), false, 'no quality inside B-race recovery lock');
+});
+
+test('rebuildFutureKeepingCompleted freezes completed cards and updates ledgers', () => {
+  const st = makeBaseState('FM', 12, ['週二', '週四', '週六', '週日']);
+  st.weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-24' });
+  const firstWo = st.weeks[0].workouts[0];
+  firstWo.completed = true;
+  firstWo.title = 'FROZEN_CARD';
+  firstWo.realActivity = { id: 'real1', date: firstWo.date, distKm: 9.2, durationMin: 52 };
+
+  st.intensity = 'intense';
+  rebuildFutureKeepingCompleted(st, { todayIso: '2026-12-24' });
+  const kept = st.weeks[0].workouts.find((x) => x.date === firstWo.date);
+  assert.equal(kept?.title, 'FROZEN_CARD');
+  assert.equal(kept?.completed, true);
+  recomputeWeekLedgers(st.weeks[0], st.raceType);
+  assert.equal(st.weeks[0].actualKm, 9.2);
+});
+
+test('clampCoachCalibration never speeds up pace and weekly settlement adjusts on heavy miss', () => {
+  const clamped = clampCoachCalibration({ volDeltaPct: 0.4, paceDeltaSec: -25, qMainDeltaPct: 0.5 }, 'balanced');
+  assert.equal(clamped.paceDeltaSec, 0);
+  assert.equal(clamped.volDeltaPct, 0.05);
+  assert.equal(clamped.qMainDeltaPct, 0.1);
+
+  const st = makeBaseState('FM', 12, ['週二', '週四', '週六', '週日']);
+  st.weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-24' });
+  st.currentWeekIdx = 1;
+  st.weeks[0].isResidualNew = false;
+  st.lastSettledWeekKey = '';
+  const settled = applyWeeklyCoachSettlement(st, '2026-12-28');
+  assert.equal(settled, true);
+  assert.match(st.lastSettlementLog, /完成率 0%/);
+  assert.equal(st.weeks[1].workouts.some((x) => x.type === 'quality'), false);
+});
