@@ -126,8 +126,11 @@ export function MeTab() {
             <strong className="block text-[16px] font-extrabold text-[#f43f5e] mt-1">{state.paces.v || '--'}</strong>
           </div>
         </div>
-        <div className="mt-2.5 pt-2.5 border-t border-white/8 text-[11px] text-[#8b96a8] tabular-nums">
-          階梯：{fmtSecPair(ladder.vo2Sec)} &lt; {fmtSecPair(ladder.tSec)} &lt; {fmtSecPair(ladder.subTSec)} &lt; {fmtSecPair(ladder.mpSec)} &lt; {fmtSecPair(ladder.easySec)}
+        <div className="mt-2.5 pt-2.5 border-t border-white/8 space-y-1 text-[11px] text-[#8b96a8] tabular-nums">
+          <div className="leading-[1.45]">
+            階梯（快→慢）：V {fmtSecPair(ladder.vo2Sec)} &lt; T {fmtSecPair(ladder.tSec)} &lt; Sub-T {fmtSecPair(ladder.subTSec)} &lt; MP {fmtSecPair(ladder.mpSec)} &lt; Float {fmtSecPair(ladder.floatStdSec)} &lt; E {fmtSecPair(ladder.easySec)} &lt; R {fmtSecPair(ladder.recSec)}
+          </div>
+          <div className="text-[10.5px] text-emerald-400/90 font-semibold">點擊查看／編輯完整 9 階配速說明 ›</div>
         </div>
       </button>
 

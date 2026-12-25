@@ -868,6 +868,35 @@ export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanP
   }
 }
 
+/**
+ * 漸進跑等距階梯配速產生器：
+ * 直接錨定跑者真實的 (mpSec, easySec) 區間做線性等分，避免固定 % MP 在不同 E–MP 寬度下
+ * 遭 easySec 硬截斷而產生「前段只差 2–3 秒、末段突然暴衝 15–20 秒」的不均勻速差。
+ */
+export function buildProgressionStepPaces(
+  paces: Pick<PlanPaceSet, 'mpSec' | 'easySec'>,
+  segments: number,
+  isBaseProg: boolean
+): { stepPaces: number[]; pcts: number[] } {
+  const n = Math.max(2, Math.round(segments));
+  const gaps = n - 1;
+  const span = Math.max(12, paces.easySec - paces.mpSec);
+  const endOffset = isBaseProg ? Math.max(n === 4 ? 6 : 8, Math.min(10, Math.round(span * 0.2))) : 0;
+  const endSec = paces.mpSec + endOffset;
+  const startMargin = Math.max(5, Math.min(8, Math.round(span * 0.16)));
+  const maxStep = n === 4 ? 12 : 14;
+  const minStep = 4;
+  const rawStartSec = Math.max(endSec + minStep * gaps, paces.easySec - startMargin);
+  const startSec = Math.min(rawStartSec, endSec + maxStep * gaps);
+  const clampedStart = Math.max(endSec + gaps, Math.min(paces.easySec - 2, startSec));
+
+  const stepPaces = Array.from({ length: n }, (_, i) =>
+    Math.round(clampedStart - ((clampedStart - endSec) * i) / gaps)
+  );
+  const pcts = stepPaces.map((pSec) => Math.round((paces.mpSec / pSec) * 100));
+  return { stepPaces, pcts };
+}
+
 export interface BuildWorkoutArgs {
   id: string;
   date: string;
@@ -1116,11 +1145,7 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
     if (role === 'lr_progression') {
       const isBaseProg = phase === 'base';
       title = isBaseProg ? '長跑後段漸加速（基礎 4 段）' : '長跑後段漸加速（4 段）';
-      const pcts = isBaseProg ? [88, 91, 94, 97] : [88, 92, 96, 100];
-      const stepPaces = pcts.map((pct, i) => {
-        const raw = paceAtPctMP(paces.mpSec, pct);
-        return isBaseProg ? Math.max(paces.mpSec + 4, Math.min(paces.easySec - 3 - i * 2, raw)) : raw;
-      });
+      const { stepPaces, pcts } = buildProgressionStepPaces(paces, 4, isBaseProg);
       mainP = stepPaces[stepPaces.length - 1];
       const maxProgMin = Math.min(pSpec.lrProgCap || 35, Math.round(estTotalMin * 0.25));
       const progMin = Math.max(16, maxProgMin);
@@ -1132,9 +1157,10 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       const labels = isBaseProg
         ? ['有氧微提速', '穩定有氧', '穩態有氧', '準馬配（不衝 MP）']
         : ['有氧巡航', '穩態有氧', '準馬配壓迫', '目標馬配'];
+      const pctTrail = pcts.map((p) => `${p}%`).join(' → ');
       lead = isBaseProg
-        ? '前段有氧打底後，分 4 段依 88% → 91% → 94% → 97% MP 溫和階梯提速，基礎期不提前衝到目標馬配。'
-        : '前段有氧打底後，分 4 段依 88% → 92% → 96% → 100% MP 階梯加速，訓練後段疲勞抗性。';
+        ? `前段有氧打底後，依個人輕鬆跑～馬配區間等距 4 段溫和提速（約 ${pctTrail} MP），基礎期不提前衝到目標馬配。`
+        : `前段有氧打底後，依個人輕鬆跑～馬配區間等距 4 段加速至馬配（約 ${pctTrail} MP），訓練後段疲勞抗性。`;
       steps = [
         { kind: 'warmup', label: `${baseKm} km 有氧巡航（兼暖身）`, paceSec: paces.easySec },
         ...pcts.map((pct, i) => {
@@ -1279,20 +1305,17 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
           ? '漸進加速跑（基礎 · 3 段）'
           : '漸進加速跑（3 段）';
     const desired = Math.round(((role === 'progression_light' ? 24 : 30) + Math.min(3, extIdx) * 4) * sc);
-    const pcts = isBaseProg ? [88, 92, 96] : [90, 95, 100];
-    const stepPaces = pcts.map((pct, i) => {
-      const raw = paceAtPctMP(paces.mpSec, pct);
-      return isBaseProg ? Math.max(paces.mpSec + 6, Math.min(paces.easySec - 4 - i * 3, raw)) : raw;
-    });
+    const { stepPaces, pcts } = buildProgressionStepPaces(paces, 3, isBaseProg);
     const c = calcTripleCappedWork(pSpec.maCapMin, pSpec.maCapKm, pSpec.maPct, stepPaces[stepPaces.length - 1], weekRefKm, 0, qCapMin, desired);
     const seg = Math.max(6, Math.floor(c.workMin / 3));
     wuMin = c.wu;
     cdMin = c.cd;
     qualWorkMin = Math.round(seg * (isBaseProg ? 1.5 : 2));
     mainP = stepPaces[stepPaces.length - 1];
+    const pctTrail = pcts.map((p) => `${p}%`).join(' → ');
     lead = isBaseProg
-      ? `${wuMin} 分鐘暖身後分 3 段依 88% → 92% → 96% MP 溫和階梯提速，基礎期避免過早衝到目標馬配。`
-      : `${wuMin} 分鐘暖身後分 3 段依 90% → 95% → 100% MP 階梯加速，每段維持穩態再換檔。`;
+      ? `${wuMin} 分鐘暖身後依個人輕鬆跑～馬配區間等距 3 段溫和提速（約 ${pctTrail} MP），基礎期避免過早衝到目標馬配。`
+      : `${wuMin} 分鐘暖身後依個人輕鬆跑～馬配區間等距 3 段加速至馬配（約 ${pctTrail} MP），每段維持穩態再換檔。`;
     mainSteps = pcts.map((pct, i) => ({
       kind: 'prog' as const,
       progIdx: i + 1,
@@ -1830,6 +1853,8 @@ export function buildTrainingPlan(
   let runningBaseLr = Math.min(initLr, +(runningBaseKm * lrShareCap).toFixed(1), hardLrCap);
   let lastNormalPeakKm = runningBaseKm;
   let lastNormalPeakLrKm = runningBaseLr;
+  let lastNormalWeekKm = runningBaseKm;
+  let lastNormalWeekLrKm = runningBaseLr;
   let prevLrDurMin = Math.round((runningBaseLr * paces.easySec) / 60);
   let prevLrIntTier = 0;
   let prevWeekWasDeloadOrBRace = false;
@@ -1932,7 +1957,14 @@ export function buildTrainingPlan(
         +(lastNormalPeakLrKm * (weeksToRace >= 2 ? 0.78 : 0.56)).toFixed(1),
         +(weekTargetKm * 0.42).toFixed(1)
       );
-    } else if (isDeload || hasBRace) {
+    } else if (isDeload) {
+      // 波浪減量週（Bompa 20–40% / 甜蜜點 25–30%）：同時比區塊高峰減 28% 並確保相對前一正常週至少減 20%
+      weekTargetKm = +Math.min(lastNormalPeakKm * 0.72, lastNormalWeekKm * 0.8).toFixed(1);
+      weekLrKm = Math.min(
+        singleSessionCapKm,
+        +Math.min(lastNormalPeakLrKm * 0.72, lastNormalWeekLrKm * 0.78).toFixed(1)
+      );
+    } else if (hasBRace) {
       weekTargetKm = +(lastNormalPeakKm * 0.78).toFixed(1);
       weekLrKm = Math.min(singleSessionCapKm, +(lastNormalPeakLrKm * 0.75).toFixed(1));
     } else if (isPostDeloadRebound) {
@@ -2317,7 +2349,7 @@ export function buildTrainingPlan(
         ? weekLrKm
         : isTaper
           ? Math.max(5, +Math.min(weekLrKm, lrKmCap, taperLrBudget, lrSingleCap).toFixed(1))
-          : Math.max(8, +Math.min(weekLrKm, lrKmCap, shareKmCapThisWk, lrSingleCap).toFixed(1));
+          : Math.max(isDeload ? 6 : 8, +Math.min(weekLrKm, lrKmCap, shareKmCapThisWk, lrSingleCap).toFixed(1));
 
     const lrExt = extCounts[lrRole] || 0;
     if (!isDeload) extCounts[lrRole] = lrExt + 1;
@@ -2466,8 +2498,10 @@ export function buildTrainingPlan(
     if (!isRaceWeek && !isTaper && !isDeload && !hasBRace && !weekHasBRaceLock && !isResidualNewW1) {
       rollingNormalWeekHist.push(plannedActualKm);
       lastNormalPeakKm = Math.max(lastNormalPeakKm, plannedActualKm);
+      lastNormalWeekKm = plannedActualKm;
       if (lrBuilt && lrBuilt.type === 'long') {
         lastNormalPeakLrKm = Math.max(lastNormalPeakLrKm, lrBuilt.distKm);
+        lastNormalWeekLrKm = lrBuilt.distKm;
         prevLrDurMin = lrBuilt.durationMin || prevLrDurMin;
         prevLrIntTier = curLrIntTier;
       }

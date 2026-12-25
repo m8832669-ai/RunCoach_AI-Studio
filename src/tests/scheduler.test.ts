@@ -4,6 +4,7 @@ import { applyWeeklyCoachSettlement, clampCoachCalibration } from '../core/calib
 import { addDays } from '../core/dates';
 import { getPlanPaceSet } from '../core/runnerProfile';
 import {
+  buildProgressionStepPaces,
   buildTrainingPlan,
   calcStepsExactKm,
   calcStepsExactMin,
@@ -374,4 +375,43 @@ test('continuity fixes prevent lead mismatch, steady_state collapse, alternation
   }
 });
 
+test('progression runs space paces evenly inside runner easy-to-MP span and wave deloads drop >= 15% from prior week', () => {
+  const paceProfiles = [
+    { mpSec: 373, easySec: 410 }, // slow
+    { mpSec: 338, easySec: 375 }, // mid
+    { mpSec: 283, easySec: 310 }, // fast
+    { mpSec: 338, easySec: 405 }, // wide gap
+    { mpSec: 344, easySec: 374 }, // tight gap
+  ];
+  for (const p of paceProfiles) {
+    for (const segs of [3, 4]) {
+      for (const isBase of [true, false]) {
+        const { stepPaces } = buildProgressionStepPaces(p, segs, isBase);
+        const diffs = stepPaces.slice(0, -1).map((s, i) => s - stepPaces[i + 1]);
+        assert.ok(Math.max(...diffs) - Math.min(...diffs) <= 1, `uneven progression diffs: ${diffs}`);
+        assert.ok(Math.min(...diffs) >= 4 && Math.max(...diffs) <= 15, `out-of-range progression diff: ${diffs}`);
+        assert.ok(stepPaces[0] < p.easySec, 'first progression segment must be faster than easySec');
+        if (isBase) {
+          assert.ok(stepPaces[stepPaces.length - 1] > p.mpSec, 'base progression must stay slower than MP');
+        } else {
+          assert.equal(stepPaces[stepPaces.length - 1], p.mpSec, 'non-base progression must finish at MP');
+        }
+      }
+    }
+  }
 
+  const st = makeBaseState('FM', 16, ['週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '45';
+  st.initLongRun = '16';
+  const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-25' });
+  let deloadCount = 0;
+  for (let i = 1; i < weeks.length; i++) {
+    if (weeks[i].isDeload) {
+      deloadCount++;
+      const prevKm = weeks[i - 1].plannedKm;
+      const curKm = weeks[i].plannedKm;
+      assert.ok(curKm <= prevKm * 0.85, `deload W${weeks[i].weekNum} too shallow: prev=${prevKm} -> ${curKm}`);
+    }
+  }
+  assert.ok(deloadCount >= 2, `expected at least 2 deload weeks, got ${deloadCount}`);
+});

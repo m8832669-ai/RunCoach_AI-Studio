@@ -99,18 +99,39 @@ export function PacesModal() {
           ))}
         </div>
 
-        <div className={`rounded-2xl border p-4 space-y-2 ${previewLadder.ok ? 'border-emerald-500/35 bg-emerald-500/8' : 'border-amber-400/40 bg-amber-500/10'}`}>
-          <div className="text-xs font-extrabold text-slate-100">
-            配速階梯單調性預覽：{previewLadder.ok ? '正常遞減 ✓' : '順序異常（請檢查快慢）'}
+        <div className={`rounded-2xl border p-4 space-y-2.5 ${previewLadder.ok ? 'border-emerald-500/35 bg-emerald-500/8' : 'border-amber-400/40 bg-amber-500/10'}`}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-extrabold text-slate-100">
+              配速階梯（由快到慢，共 9 階）
+            </span>
+            <span className={`text-[11px] font-bold ${previewLadder.ok ? 'text-emerald-300' : 'text-amber-300'}`}>
+              {previewLadder.ok ? '正常遞增 ✓' : '順序異常（請檢查快慢）'}
+            </span>
           </div>
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs tabular-nums text-slate-300">
-            <span>VO2max：<strong className="text-rose-300">{fmtPace(previewLadder.set.vo2Sec)}</strong></span>
-            <span>門檻 T：<strong className="text-amber-300">{fmtPace(previewLadder.set.tSec)}</strong></span>
-            <span>次閾值：<strong className="text-sky-300">{fmtPace(previewLadder.set.subTSec)}</strong></span>
-            <span>馬拉松 MP：<strong className="text-emerald-300">{fmtPace(previewLadder.set.mpSec)}</strong></span>
-            <span>輕鬆跑 E：<strong className="text-slate-100">{fmtPace(previewLadder.set.easySec)}</strong></span>
-            <span>恢復跑 R：<strong className="text-slate-400">{fmtPace(previewLadder.set.recSec)}</strong></span>
+          <div className="space-y-1.5 text-xs tabular-nums">
+            {[
+              { name: 'VO2max（V）', pace: previewLadder.set.vo2Sec, cls: 'text-rose-300', desc: '400／800m 最大攝氧間歇' },
+              { name: '門檻（T）', pace: previewLadder.set.tSec, cls: 'text-amber-300', desc: '巡航間歇／乳酸門檻跑' },
+              { name: '次閾值（Sub-T）', pace: previewLadder.set.subTSec, cls: 'text-sky-300', desc: `次門檻短休間歇（專項 ${fmtPace(previewLadder.set.subTSpecSec)}）` },
+              { name: '馬配（MP）', pace: previewLadder.set.mpSec, cls: 'text-emerald-300', desc: '目標比賽配速／馬配段' },
+              { name: '緊浮動（Float 緊）', pace: previewLadder.set.floatTightSec, cls: 'text-teal-300', desc: '專項變速動態恢復段' },
+              { name: '標準浮動（Float 標）', pace: previewLadder.set.floatStdSec, cls: 'text-teal-200', desc: '建構期變速跑恢復段' },
+              { name: '鬆浮動（Float 鬆）', pace: previewLadder.set.floatLooseSec, cls: 'text-slate-200', desc: '基礎變速／漸進起跑銜接' },
+              { name: '輕鬆跑（E / Z2）', pace: previewLadder.set.easySec, cls: 'text-slate-100', desc: '日常有氧打底與巡航' },
+              { name: '恢復跑（R）', pace: previewLadder.set.recSec, cls: 'text-slate-400', desc: '隔日排酸與低負荷恢復' },
+            ].map((row) => (
+              <div key={row.name} className="flex items-center justify-between gap-2 py-0.5 border-b border-white/6 last:border-b-0">
+                <div className="min-w-0">
+                  <span className="font-bold text-slate-200">{row.name}</span>
+                  <span className="block text-[10.5px] text-slate-400 truncate">{row.desc}</span>
+                </div>
+                <strong className={`text-[13px] shrink-0 ${row.cls}`}>{fmtPace(row.pace)}/km</strong>
+              </div>
+            ))}
           </div>
+          <p className="text-[10.5px] text-slate-400 leading-relaxed pt-1">
+            階梯錨定你目前的 Z2 / T / V 與推估當下馬配（MP），系統會強制維持「快 → 慢」嚴格單調遞增，避免配速反轉或擠壓。漸進跑會直接依你自己的「輕鬆跑～馬配」區間做等距分檔。
+          </p>
         </div>
 
         <button
