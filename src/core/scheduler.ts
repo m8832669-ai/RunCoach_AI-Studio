@@ -438,7 +438,7 @@ export function splitExtensionFirst(
       const tot = N * d;
       if (prevState) {
         const { n: pN, d: pd, tot: ptot } = prevState;
-        if (tot > Math.max(ptot * 1.22, ptot + 8)) continue;
+        if (tot > Math.max(ptot * 1.25, ptot + 5)) continue;
         if (d < pd - 2) continue;
         if (N < pN && tot < ptot * 0.92 && d < pd + 2) continue;
         if (tot < ptot * 0.88) continue;
@@ -567,7 +567,9 @@ export function splitAlternationsCoupling(
   if (!candidates.length) {
     const g = allowedGears[0];
     const [df, dr] = ALT_GEARS[g];
-    const N = Math.max(nFloor, Math.min(maxN, Math.round(T_target / (df + dr))));
+    const capByPrev = prevState && !isDeload ? Math.max(nFloor, Math.floor(Math.max(prevState.fast * 1.25, prevState.fast + 4) / df)) : maxN;
+    const effFloor = prevState && !isDeload ? Math.min(nFloor, capByPrev) : nFloor;
+    const N = Math.max(effFloor, Math.min(maxN, capByPrev, Math.round(T_target / (df + dr))));
     return { g, n: N, df, dr, tot: N * (df + dr), fast: N * df };
   }
   candidates.sort((a, b) => a.score - b.score);
@@ -824,7 +826,7 @@ export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanP
     if (cur.pct > totalLimit) {
       const qList = workouts
         .filter((x) => x.type === 'quality' && getWorkoutQualityWorkMin(x) > 0)
-        .sort((a, b) => (a.priorityLabel === '次品質' ? -1 : 1));
+        .sort((a, b) => getWorkoutQualityWorkMin(b) - getWorkoutQualityWorkMin(a));
       for (const qWo of qList) {
         cur = calcStats();
         if (cur.pct <= totalTarget) break;
@@ -888,6 +890,7 @@ export interface BuildWorkoutArgs {
   weekRefKm?: number;
   daysCount?: number;
   isDeload?: boolean;
+  isSoftReturn?: boolean;
   isTaper?: boolean;
   allowStrides?: boolean;
   progressP?: number;
@@ -918,6 +921,7 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
     weekRefKm = 50,
     daysCount = 4,
     isDeload = false,
+    isSoftReturn = false,
     isTaper = false,
     allowStrides = true,
     progressP = 0.5,
@@ -1365,7 +1369,10 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
     const rawDesired = isBridge ? 20 + Math.min(2, extIdx) * 4 : 28 + extIdx * 4.5;
     const holdMaint = !isDeload && mem.thresholdAtCeiling && phase === 'specific';
     const desiredW = holdMaint ? Math.round(pSpec.stCapMin * 0.72) : Math.round(rawDesired * sc);
-    const c = calcTripleCappedWork(pSpec.stCapMin, pSpec.stCapKm, pSpec.stPct, paces.subTSec, weekRefKm, 0.15, qCapMin, desiredW);
+    const effStCapMin = isDeload ? Math.max(12, Math.round(pSpec.stCapMin * 0.68)) : pSpec.stCapMin;
+    const effStCapKm = isDeload ? +(pSpec.stCapKm * 0.68).toFixed(1) : pSpec.stCapKm;
+    const c = calcTripleCappedWork(effStCapMin, effStCapKm, pSpec.stPct, paces.subTSec, weekRefKm, 0.15, qCapMin, desiredW);
+    const relaxMemSubT = isDeload || isSoftReturn;
     const split = splitExtensionFirst(
       c.workMin,
       6,
@@ -1374,16 +1381,16 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       1,
       2,
       5,
-      isDeload ? null : mem.sub_t || null,
+      relaxMemSubT ? null : mem.sub_t || null,
       7,
-      isDeload ? null : mem.sub_t_anchor || null
+      relaxMemSubT ? null : mem.sub_t_anchor || null
     );
     if (split.tot > c.capMin) {
       const nSafe = Math.max(2, Math.floor(c.capMin / Math.max(6, split.d)));
       split.n = nSafe;
       split.tot = nSafe * split.d;
     }
-    if (!isDeload) {
+    if (!isDeload && !isSoftReturn) {
       mem.sub_t = split;
       mem.sub_t_anchor = Math.max(mem.sub_t_anchor || 0, split.tot);
       if (split.tot >= c.capMin * 0.92) mem.thresholdAtCeiling = true;
@@ -1411,7 +1418,10 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
     title = '巡航間歇 (T-Pace)';
     const holdMaint = !isDeload && mem.thresholdAtCeiling && phase === 'specific';
     const desiredW = holdMaint ? Math.round(pSpec.ctCapMin * 0.72) : Math.round((22 + extIdx * 3.5) * sc);
-    const c = calcTripleCappedWork(pSpec.ctCapMin, pSpec.ctCapKm, pSpec.ctPct, paces.tSec, weekRefKm, 0.18, qCapMin, desiredW);
+    const effCtCapMin = isDeload ? Math.max(10, Math.round(pSpec.ctCapMin * 0.68)) : pSpec.ctCapMin;
+    const effCtCapKm = isDeload ? +(pSpec.ctCapKm * 0.68).toFixed(1) : pSpec.ctCapKm;
+    const c = calcTripleCappedWork(effCtCapMin, effCtCapKm, pSpec.ctPct, paces.tSec, weekRefKm, 0.18, qCapMin, desiredW);
+    const relaxMemCr = isDeload || isSoftReturn;
     const split = splitExtensionFirst(
       c.workMin,
       5,
@@ -1420,16 +1430,16 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       1,
       2,
       5,
-      isDeload ? null : mem.cruise_t || null,
+      relaxMemCr ? null : mem.cruise_t || null,
       6,
-      isDeload ? null : mem.cruise_t_anchor || null
+      relaxMemCr ? null : mem.cruise_t_anchor || null
     );
     if (split.tot > c.capMin) {
       const nSafe = Math.max(2, Math.floor(c.capMin / Math.max(5, split.d)));
       split.n = nSafe;
       split.tot = nSafe * split.d;
     }
-    if (!isDeload) {
+    if (!isDeload && !isSoftReturn) {
       mem.cruise_t = split;
       mem.cruise_t_anchor = Math.max(mem.cruise_t_anchor || 0, split.tot);
       if (split.tot >= c.capMin * 0.92) mem.thresholdAtCeiling = true;
@@ -1523,8 +1533,11 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       !isDeload && phase === 'specific' && mem.lastAltTotalMin && !mem.mp_int
         ? Math.max(30, mem.lastAltTotalMin)
         : Math.round((32 + extIdx * 5.5) * sc);
-    const c = calcTripleCappedWork(pSpec.miCapMin, pSpec.miCapKm, pSpec.miPct, paces.mpSec, weekRefKm, 0.1, qCapMin, rawDesired);
+    const effMiCapMin = isDeload ? Math.max(18, Math.round(pSpec.miCapMin * 0.68)) : pSpec.miCapMin;
+    const effMiCapKm = isDeload ? +(pSpec.miCapKm * 0.68).toFixed(1) : pSpec.miCapKm;
+    const c = calcTripleCappedWork(effMiCapMin, effMiCapKm, pSpec.miPct, paces.mpSec, weekRefKm, 0.1, qCapMin, rawDesired);
     const maxSingleD = Math.min(24, Math.max(12, Math.floor(c.capMin / 2)));
+    const relaxMemMp = isDeload || isSoftReturn;
     let split = splitExtensionFirst(
       c.workMin,
       10,
@@ -1533,21 +1546,21 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       1,
       2,
       3,
-      isDeload ? null : mem.mp_int || null,
+      relaxMemMp ? null : mem.mp_int || null,
       10,
-      isDeload ? null : mem.mp_int_anchor || null
+      relaxMemMp ? null : mem.mp_int_anchor || null
     );
     if (split.tot > c.capMin) {
       const nSafe = Math.max(2, Math.min(3, Math.ceil(c.capMin / maxSingleD)));
       const dSafe = Math.max(10, Math.floor(c.capMin / nSafe));
       split = { n: nSafe, d: dSafe, tot: nSafe * dSafe };
     }
-    if (!isDeload && mem.mp_int && mem.mp_int.tot === split.tot && mem.mp_int.n === split.n && split.tot >= c.capMin - 2) {
+    if (!isDeload && !isSoftReturn && mem.mp_int && mem.mp_int.tot === split.tot && mem.mp_int.n === split.n && split.tot >= c.capMin - 2) {
       const altN = split.n === 3 ? 2 : 3;
       const altD = Math.round(split.tot / altN);
       if (altD >= 10 && altD <= 25 && altN * altD <= c.capMin) split = { n: altN, d: altD, tot: altN * altD };
     }
-    if (!isDeload) {
+    if (!isDeload && !isSoftReturn) {
       mem.mp_int = split;
       mem.mp_int_anchor = Math.max(mem.mp_int_anchor || 0, split.tot);
     }
@@ -1592,9 +1605,10 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
     const c = calcTripleCappedWork(Math.min(rawTMax, pSpec.stCapMin + 6), pSpec.stCapKm * 1.1, pSpec.stPct * 1.15, paces.subTSec, weekRefKm, 0, qCapMin);
     const altScale = isDeload ? Math.min(0.75, sc) : Math.min(1.12, Math.max(0.85, sc));
     const baseT = Math.max(16, Math.min(c.capMin, Math.round(tMin * Math.pow(1.1, extIdx) * altScale)));
-    const minGear = isSpec ? 2 : 0;
-    const alt = splitAlternationsCoupling(baseT, isDeload ? null : mem.alt || null, minGear, 8, isDeload);
-    if (!isDeload) {
+    const relaxMemAlt = isDeload || isSoftReturn;
+    const minGear = isSpec && !relaxMemAlt ? (mem.alt ? Math.min(2, mem.alt.g + 1) : 1) : 0;
+    const alt = splitAlternationsCoupling(baseT, relaxMemAlt ? null : mem.alt || null, minGear, 8, relaxMemAlt);
+    if (!isDeload && !isSoftReturn) {
       mem.alt = alt;
       mem.lastAltTotalMin = alt.tot;
     }
@@ -1831,6 +1845,9 @@ export function buildTrainingPlan(
   let qualityLrToggle = 0;
   let baseQualityLrCount = 0;
   let weeksSinceDeload = 0;
+  let lastNormalPhase: PhaseKey | null = null;
+  let lastNormalWasQualityLr = false;
+  let prevWeekWasBRaceLock = false;
 
   const weeks: TrainingWeek[] = [];
   for (let w = 0; w < totalWeeks; w++) {
@@ -1873,11 +1890,19 @@ export function buildTrainingPlan(
 
     const isDateInBRaceLock = (dt: string) => Boolean(bRaceDateStr && bRaceLockDays && dt && dt > bRaceDateStr && dt <= bRaceLockEndStr);
 
+    const isPostBRaceReturn = prevWeekWasBRaceLock && !isDeload && !isTaper && !isRaceWeek && !hasBRace && !isBlockBridge;
+    const isSpecificEntry = phase === 'specific' && lastNormalPhase !== null && lastNormalPhase !== 'specific';
     let isQualityLrWeek = false;
-    if (!isDeload && !isTaper && !isRaceWeek && !hasBRace && !isBlockBridge) {
+    if (!isDeload && !isTaper && !isRaceWeek && !hasBRace && !isBlockBridge && !isPostBRaceReturn) {
       if (phase === 'specific' || (phase === 'build' && tier >= 2) || (phase === 'base' && tier >= 2) || (phase === 'build' && tier === 1 && late)) {
-        isQualityLrWeek = qualityLrToggle % 2 === 1;
-        qualityLrToggle++;
+        if (isSpecificEntry && !lastNormalWasQualityLr) {
+          // 剛切換進入專項期且上一正常週為純長跑：先維持純長跑過渡一週，避免品質量暴衝
+          isQualityLrWeek = false;
+          qualityLrToggle = 1;
+        } else {
+          isQualityLrWeek = qualityLrToggle % 2 === 1;
+          qualityLrToggle++;
+        }
       }
     }
 
@@ -2092,8 +2117,8 @@ export function buildTrainingPlan(
       }
     });
 
-    const reboundBoost = isPostDeloadRebound ? 1.06 : 1.0;
-    const baseIntervalScale = (isDeload ? 0.72 : lrTakesQuality ? (daysCount <= 3 ? 0.82 : 0.9) : 1.0) * ip.durScale * reboundBoost;
+    const returnSoftMult = isPostBRaceReturn ? 0.76 : isPostDeloadRebound ? 0.94 : isSpecificEntry ? 0.85 : 1.0;
+    const baseIntervalScale = (isDeload ? 0.72 : lrTakesQuality ? (daysCount <= 3 ? 0.82 : 0.9) : 1.0) * ip.durScale * returnSoftMult;
     const progressP = pInfo.totalPhaseWeeks > 1 ? (pInfo.weekInPhase - 1) / (pInfo.totalPhaseWeeks - 1) : 0.6;
     const builtBySlot: Record<number, WorkoutItem> = {};
     let usedKm = 0;
@@ -2102,8 +2127,8 @@ export function buildTrainingPlan(
     finalChosenQ.forEach((s, qi) => {
       const qRole = slotRoles[s];
       const qExt = extCounts[qRole] || 0;
-      if (!isDeload) extCounts[qRole] = qExt + 1;
-      const slotQCap = qi === 0 ? ip.qCapMin : Math.min(ip.qCapMin, q1BuiltDur);
+      if (!isDeload && !isPostBRaceReturn) extCounts[qRole] = qExt + 1;
+      const slotQCap = qi === 0 ? ip.qCapMin : Math.min(ip.qCapMin, Math.max(Math.round(ip.qCapMin * 0.82), q1BuiltDur));
       const qScale = qi === 0 ? baseIntervalScale : baseIntervalScale * 0.85;
       builtBySlot[s] = buildWorkoutItem({
         id: `w${w}_q${qi}`,
@@ -2126,6 +2151,7 @@ export function buildTrainingPlan(
         weekRefKm: weekTargetKm,
         daysCount,
         isDeload,
+        isSoftReturn: isPostBRaceReturn,
         isTaper,
         progressP,
         splitMemory,
@@ -2175,7 +2201,10 @@ export function buildTrainingPlan(
             const cutM = Math.ceil(((qWoBuilt.distKm - qSingleCap) * pSec) / 60);
             const nextM = Math.max(8, Number(minM[1]) - cutM);
             mStep.duration = mStep.duration.replace(/(\d+(?:\.\d+)?)\s*分鐘/, `${nextM} 分鐘`);
-            qWoBuilt.qualityWorkMin = nextM;
+            qWoBuilt.qualityWorkMin =
+              qWoBuilt.role === 'steady_state' || qWoBuilt.role === 'steady_state_light'
+                ? Math.round(nextM * 0.5)
+                : nextM;
             qWoBuilt.distKm = calcStepsExactKm(qWoBuilt.steps, qWoBuilt.paceSec);
             qWoBuilt.durationMin = calcStepsExactMin(qWoBuilt.steps, qWoBuilt.paceSec);
           }
@@ -2382,6 +2411,10 @@ export function buildTrainingPlan(
             if (nextKm <= qCapSingle) {
               qWo.distKm = nextKm;
               qWo.durationMin = calcStepsExactMin(qWo.steps, qWo.paceSec);
+              const newWuM = wuStep?.label ? /(\d+)\s*分鐘/.exec(wuStep.label) : null;
+              if (newWuM && qWo.lead) {
+                qWo.lead = qWo.lead.replace(/^\d+\s*分鐘暖身後/, `${newWuM[1]} 分鐘暖身後`);
+              }
               if (qi === 0) q1FinalDur = qWo.durationMin;
               usedKm += Math.max(0, +(qWo.distKm - prevKm).toFixed(1));
               deficit = +(weekTargetKm - usedKm).toFixed(1);
@@ -2440,12 +2473,21 @@ export function buildTrainingPlan(
       }
       weeksSinceDeload++;
       prevWeekWasDeloadOrBRace = false;
+      prevWeekWasBRaceLock = false;
+      lastNormalPhase = phase;
+      lastNormalWasQualityLr = lrTakesQuality;
     } else if (isDeload || hasBRace) {
       weeksSinceDeload = 0;
       prevWeekWasDeloadOrBRace = true;
+      prevWeekWasBRaceLock = hasBRace;
+    } else if (weekHasBRaceLock) {
+      weeksSinceDeload = 0;
+      prevWeekWasDeloadOrBRace = true;
+      prevWeekWasBRaceLock = true;
     } else if (isResidualNewW1) {
       weeksSinceDeload = 0;
       prevWeekWasDeloadOrBRace = false;
+      prevWeekWasBRaceLock = false;
     }
 
     const totalKmDisplay = isRaceWeek ? Math.round(plannedActualKm + (isHM ? 21.1 : 42.2)) : Math.round(plannedActualKm);

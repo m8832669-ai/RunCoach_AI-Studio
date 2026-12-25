@@ -23,6 +23,7 @@ import { buildWorkoutProposal } from '../../core/calibration';
 import { computeWorkoutNutrition } from '../../core/nutrition';
 import { findMatchingShoe } from '../../core/reviews';
 import { getTodayFreshSleep } from '../../core/runnerProfile';
+import { GelCarbWheelPicker } from '../shared/GelCarbWheelPicker';
 import { buildPreRunContextText, buildPostRunContextText } from '../../ai/prompts';
 import { callGemini } from '../../services/gemini';
 import {
@@ -1026,43 +1027,16 @@ export function WorkoutDetailModal() {
               <div className="bg-[#38bdf8]" style={{ flexGrow: Math.max(10, Math.min(60, nutrition.actualRate)) }} />
             </div>
 
-            <div className="rounded-[13px] border border-white/8 bg-white/[0.035] px-3 py-[10px]">
-              <div className="flex items-center justify-between text-[12px] text-[#8b96a8]">
-                <label htmlFor="gelCarbSlider">單包能量膠碳水</label>
-                <strong className="text-[#22c55e] tabular-nums">{nutrition.gelCarbG} g / 包</strong>
-              </div>
-              <input
-                id="gelCarbSlider"
-                type="range"
-                min={20}
-                max={50}
-                step={5}
-                value={state.prefGelCarbG || 25}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  updateState((d) => {
-                    d.prefGelCarbG = val;
-                  });
-                }}
-                className="w-full accent-[#22c55e] mt-2"
-              />
-              <div className="flex gap-1.5 mt-2">
-                {[20, 25, 30, 40].map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => updateState((d) => { d.prefGelCarbG = g; })}
-                    className={`flex-1 py-[5px] rounded-full text-[11.5px] font-bold border transition ${
-                      (state.prefGelCarbG || 25) === g
-                        ? 'bg-[rgba(34,197,94,0.14)] border-[rgba(34,197,94,0.55)] text-[#22c55e]'
-                        : 'bg-[#171e29] border-white/8 text-[#8b96a8]'
-                    }`}
-                  >
-                    {g}g
-                  </button>
-                ))}
-              </div>
-            </div>
+            <GelCarbWheelPicker
+              value={state.prefGelCarbG || 25}
+              min={20}
+              max={50}
+              onChange={(val) => {
+                updateState((d) => {
+                  d.prefGelCarbG = val;
+                });
+              }}
+            />
 
             {nutrition.needDualCarb ? (
               <div className="rounded-[10px] border border-[rgba(245,158,11,0.34)] bg-[rgba(245,158,11,0.11)] px-[10px] py-2 text-[11.5px] text-[#fcd34d] leading-[1.45]">

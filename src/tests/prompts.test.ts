@@ -6,7 +6,7 @@ import {
   buildPreRunContextText,
   buildReviewPrompt,
 } from '../ai/prompts';
-import { computePeriodStats } from '../core/reviews';
+import { computePeriodStats, normalizeWeeklyPeriodId } from '../core/reviews';
 import { buildTrainingPlan } from '../core/scheduler';
 import { emptyState } from '../services/storage';
 
@@ -159,4 +159,105 @@ test('buildChatContextPrompt includes recent chat history, neighbor weeks, and r
   assert.match(txt, /近 7 天實跑/);
   assert.match(txt, /心率區間：Z1≤128/);
   assert.match(txt, /教練紀律/);
+});
+
+test('weekly review normalizes raw startDate, excludes indoor EF, includes postFeedback, paces, HR zones, and bridges last week to current week', () => {
+  const st = makePromptState();
+  // Week 0: 2026-12-21..2026-12-27 (previous week relative to todayIso = 2026-12-29)
+  // Week 1: 2026-12-28..2027-01-03 (current week)
+  const w0 = st.weeks[0];
+  assert.equal(normalizeWeeklyPeriodId(w0.startDate), '2026-W52');
+  assert.equal(normalizeWeeklyPeriodId('2026-W52'), '2026-W52');
+
+  w0.workouts[0].postFeedback = '後段小腿微緊，但呼吸順暢';
+  w0.workouts[0].completed = true;
+  w0.workouts[0].realActivity = {
+    id: 'run_out_1',
+    name: 'Outdoor Easy',
+    date: w0.workouts[0].date,
+    distKm: 8,
+    durationMin: 48,
+    avgPaceSec: 360,
+    avgHR: 140,
+    load: 48,
+    hrZones: [300, 2100, 480, 0, 0],
+  };
+  const indoorAct = {
+    id: 'run_in_1',
+    name: 'Treadmill Run',
+    date: w0.workouts[1].date,
+    distKm: 10,
+    durationMin: 45,
+    avgPaceSec: 270,
+    avgHR: 145,
+    load: 55,
+    isIndoor: true,
+  };
+  st.activities = [w0.workouts[0].realActivity, indoorAct];
+
+  // computePeriodStats must exclude indoor run from avgEF
+  // Outdoor EF = (8000 / 48) / 140 = 1.19
+  const stNow = computePeriodStats(st.activities, []);
+  assert.equal(stNow.avgEF, 1.19);
+
+  // Even when passed a raw YYYY-MM-DD startDate, buildReviewPrompt must canonicalize and ground everything
+  const prompt = buildReviewPrompt({
+    st,
+    type: 'weekly',
+    periodId: w0.startDate,
+    stNow,
+    stPrev: computePeriodStats([], []),
+    isMtd: false,
+    startDate: '2026-12-21',
+    endDate: '2026-12-27',
+    todayIso: '2026-12-29',
+  });
+  assert.match(prompt, /週回顧 2026-W52/);
+  assert.match(prompt, /跑者基準配速：Z2 6:15 \/ T 5:05 \/ V 4:35/);
+  assert.match(prompt, /心率區間：Z1≤128/);
+  assert.match(prompt, /本週原訂排課與執行明細/);
+  assert.match(prompt, /後段小腿微緊，但呼吸順暢/);
+  assert.match(prompt, /（室內）10km/);
+  assert.match(prompt, /下一週（本週）課表（程式實際排課）/);
+  assert.match(prompt, /直接銜接下一週（本週）已排定課表/);
+  assert.match(prompt, /個人風格校正/);
+});
+
+test('buildReviewPrompt resolves weeks from pastPlanIdx when reviewing archived plans', () => {
+  const st = makePromptState();
+  const archivedWk = { ...st.weeks[0], subtitle: '封存基礎期 W1' };
+  st.pastPlans = [
+    {
+      id: 'pp_1',
+      status: 'completed',
+      raceName: 'Old Marathon',
+      raceType: 'FM',
+      raceDate: '2026-04-01',
+      createdAt: '2025-12-20',
+      archivedAt: '2026-04-02',
+      intensity: 'balanced',
+      predMin: 240,
+      tier: 2,
+      doneCount: 1,
+      totalCount: 4,
+      weeks: [archivedWk],
+    },
+  ];
+  st.weeks = [];
+
+  const prompt = buildReviewPrompt({
+    st,
+    type: 'weekly',
+    periodId: '2026-W52',
+    stNow: computePeriodStats([], []),
+    stPrev: computePeriodStats([], []),
+    isMtd: false,
+    startDate: '2026-12-21',
+    endDate: '2026-12-27',
+    todayIso: '2027-02-01',
+    pastPlanIdx: 0,
+  });
+  assert.match(prompt, /封存基礎期 W1/);
+  assert.match(prompt, /Old Marathon/);
+  assert.match(prompt, /本週原訂排課與執行明細/);
 });

@@ -975,7 +975,7 @@ export function PastPlanModal() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => openReview('weekly', wkKey, selectedPastPlanIdx)}
+                      onClick={() => openReview('weekly', wkKey, selectedPastPlanIdx, { autoGenerate: true })}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-[#171e29] border border-white/16 text-[11.5px] font-bold text-[#f3f6fb] shrink-0"
                     >
                       <Play className="w-3 h-3 fill-current" /> 週回顧

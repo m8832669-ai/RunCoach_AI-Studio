@@ -317,3 +317,61 @@ test('base phase diversifies aerobic pool, keeps paces between easySec and mpSec
   assert.ok(stridesTotal > 0 && stridesOnSat === stridesTotal, `easy_strides should sit on Saturday before Sunday LR (${stridesOnSat}/${stridesTotal})`);
 });
 
+test('continuity fixes prevent lead mismatch, steady_state collapse, alternations gear leap, and hard post-B-race spike', () => {
+  const st = makeBaseState('FM', 20, ['週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '50';
+  st.initLongRun = '15';
+  const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2027-01-04' });
+
+  let prevSteadyQ: number | null = null;
+  for (const w of weeks) {
+    for (const wo of w.workouts) {
+      const wuStep = wo.steps?.find((x) => x.kind === 'warmup');
+      const wuM = wuStep?.label ? /^(\d+)\s*分鐘/.exec(wuStep.label) : null;
+      const leadM = wo.lead ? /^(\d+)\s*分鐘暖身後/.exec(wo.lead) : null;
+      if (wuM && leadM) {
+        assert.equal(wuM[1], leadM[1], `lead warmup mismatch on ${wo.date} ${wo.role}`);
+      }
+      if (!w.isDeload && w.phaseKey !== 'taper' && w.phaseKey !== 'race' && wo.role === 'steady_state') {
+        const q = getWorkoutQualityWorkMin(wo);
+        if (prevSteadyQ !== null) {
+          assert.ok(q >= prevSteadyQ * 0.72, `steady_state dropped sharply: ${prevSteadyQ} -> ${q}`);
+        }
+        prevSteadyQ = q;
+      }
+    }
+  }
+
+  // B-race return week softens quality and keeps long run aerobic
+  const bSt = makeBaseState('FM', 20, ['週一', '週二', '週四', '週六', '週日'], 'balanced');
+  bSt.initMileage = '50';
+  bSt.initLongRun = '15';
+  bSt.raceDate = addDays('2027-01-04', 20 * 7 - 1);
+  bSt.bRace = '21.1k B';
+  bSt.bRaceDate = addDays('2027-01-04', 12 * 7 + 6);
+  bSt.bRaceDist = '21.1';
+  const bWeeks = buildTrainingPlan(bSt, { isFreshCreate: false, todayIso: '2027-01-04' });
+  const w12 = bWeeks[11];
+  const w15 = bWeeks[14];
+  assert.ok(w15.workouts.some((x) => x.role === 'lr_pure'), 'post-B-race return week should keep long run aerobic');
+  const q12 = w12.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
+  const q15 = w15.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
+  assert.ok(q15 <= q12 * 1.15, `post-B-race return quality spiked too high: W12=${q12}m -> W15=${q15}m`);
+
+  // Check alternations_float across build -> specific never leaps >35%
+  let prevAltQ: number | null = null;
+  for (const w of bWeeks) {
+    if (w.isDeload || w.phaseKey === 'taper' || w.phaseKey === 'race') continue;
+    for (const wo of w.workouts) {
+      if (wo.role === 'alternations_float') {
+        const q = getWorkoutQualityWorkMin(wo);
+        if (prevAltQ !== null) {
+          assert.ok(q <= prevAltQ * 1.35, `alternations_float leaped: ${prevAltQ} -> ${q}`);
+        }
+        prevAltQ = q;
+      }
+    }
+  }
+});
+
+

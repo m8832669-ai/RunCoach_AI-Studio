@@ -10,7 +10,7 @@ import type {
 } from '../types';
 import { addDays, fmtPace, getISOWeekKey, todayStr } from '../core/dates';
 import { applyWeeklyCoachSettlement, buildWorkoutProposal } from '../core/calibration';
-import { buildTemplateFromRunDays, findMatchingShoe, normalizeRunDaysState } from '../core/reviews';
+import { buildTemplateFromRunDays, findMatchingShoe, normalizeRunDaysState, normalizeWeeklyPeriodId } from '../core/reviews';
 import { computeReadiness, determineTier, getDerivedMarathonPaceAndDur, getPlanPaceSet, verifyPaceLadderMonotonic } from '../core/runnerProfile';
 import {
   buildTrainingPlan,
@@ -52,6 +52,8 @@ export interface ActiveReviewRef {
   type: ReviewType;
   periodId: string;
   pastPlanIdx?: number;
+  autoGenerate?: boolean;
+  openToken?: number;
 }
 
 export type ModalId =
@@ -88,7 +90,7 @@ interface AppContextValue {
   openWorkout: (wIdx: number, woIdx: number, pastRef?: { planIdx: number; wIdx: number; woIdx: number }) => void;
   closeWorkout: () => void;
   activeReviewRef: ActiveReviewRef | null;
-  openReview: (type: ReviewType, periodId?: string, pastPlanIdx?: number) => void;
+  openReview: (type: ReviewType, periodId?: string, pastPlanIdx?: number, opts?: { autoGenerate?: boolean }) => void;
   closeReview: () => void;
   openModal: ModalId;
   setOpenModal: (m: ModalId) => void;
@@ -274,22 +276,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setActiveWorkoutRef(null);
   }, []);
 
-  const openReview = useCallback((type: ReviewType, periodId?: string, pastPlanIdx?: number) => {
-    const today = todayStr();
-    let pid = periodId;
-    if (!pid) {
-      if (type === 'weekly') pid = getISOWeekKey(today);
-      else if (type === 'monthly') {
-        const dd = Number(today.slice(8, 10));
-        const dt = new Date(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 1 - (dd <= 5 ? 1 : 0), 1);
-        pid = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
-      } else {
-        pid = today.slice(0, 4);
+  const openReview = useCallback(
+    (type: ReviewType, periodId?: string, pastPlanIdx?: number, opts?: { autoGenerate?: boolean }) => {
+      const today = todayStr();
+      let pid = periodId ? String(periodId).trim() : '';
+      if (!pid) {
+        if (type === 'weekly') pid = getISOWeekKey(today);
+        else if (type === 'monthly') {
+          const dd = Number(today.slice(8, 10));
+          const dt = new Date(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 1 - (dd <= 5 ? 1 : 0), 1);
+          pid = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+        } else {
+          pid = today.slice(0, 4);
+        }
+      } else if (type === 'weekly') {
+        pid = normalizeWeeklyPeriodId(pid);
       }
-    }
-    setActiveReviewRef({ type, periodId: pid, pastPlanIdx });
-    setOpenModal('review');
-  }, []);
+      setActiveReviewRef({
+        type,
+        periodId: pid,
+        pastPlanIdx,
+        autoGenerate: opts?.autoGenerate,
+        openToken: Date.now(),
+      });
+      setOpenModal('review');
+    },
+    []
+  );
 
   const closeReview = useCallback(() => {
     setOpenModal(null);

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowUpDown, Play, RefreshCw } from 'lucide-react';
+import { ArrowUpDown, RefreshCw, Sparkles } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
+  addDays,
   daysUntil,
   fmtDur,
   fmtSleep,
   fmtWeekDateRange,
+  getISOWeekKey,
   todayStr,
 } from '../../core/dates';
 import { determineTier, getDerivedMarathonPaceAndDur, getTodayFreshSleep } from '../../core/runnerProfile';
@@ -38,8 +40,9 @@ export function RunTab() {
   const freshSleep = getTodayFreshSleep(state.wellness);
   const selIdx = Math.min(state.selectedWeekIdx, Math.max(0, state.weeks.length - 1));
   const curWk = hasPlan ? state.weeks[selIdx] : null;
-  const isPastWeek = hasPlan && selIdx < state.currentWeekIdx;
-  const isCurrentWeek = hasPlan && selIdx === state.currentWeekIdx;
+  const today = todayStr();
+  const isPastWeek = hasPlan && (selIdx < state.currentWeekIdx || Boolean(curWk?.startDate && addDays(curWk.startDate, 6) < today));
+  const isCurrentWeek = hasPlan && !isPastWeek && selIdx === state.currentWeekIdx;
 
   const daysToRace = state.raceDate ? daysUntil(state.raceDate, todayStr()) : null;
   const ctlSeries = (state.wellnessSeries || [])
@@ -419,12 +422,19 @@ export function RunTab() {
             </div>
           ) : null}
 
-          {/* Plan Capacity Warning Banner (60km cap / residual W1 explanation) */}
-          {state.planCapacityWarning ? (
-            <div className="bg-[rgba(245,158,11,0.14)] border border-[rgba(245,158,11,0.45)] rounded-[14px] px-3 py-[10px] text-[12px] text-[#fcd34d] mb-3 leading-[1.5]">
-              {state.planCapacityWarning}
-            </div>
-          ) : null}
+          {/* Plan Capacity Warning Banner (show residual W1 explanation ONLY on Week 1 residual week) */}
+          {(() => {
+            const rawWarn = state.planCapacityWarning || '';
+            const bannerWarn = curWk?.isResidualNew
+              ? rawWarn
+              : rawWarn.replace(/\s*首週殘週說明：[^。]*。/g, '').trim();
+            if (!bannerWarn) return null;
+            return (
+              <div className="bg-[rgba(245,158,11,0.14)] border border-[rgba(245,158,11,0.45)] rounded-[14px] px-3 py-[10px] text-[12px] text-[#fcd34d] mb-3 leading-[1.5]">
+                {bannerWarn}
+              </div>
+            );
+          })()}
 
           {curWk ? (
             <div onTouchStart={handleBodyTouchStart} onTouchEnd={handleBodyTouchEnd}>
@@ -467,10 +477,10 @@ export function RunTab() {
                 {isPastWeek ? (
                   <button
                     type="button"
-                    onClick={() => openReview('weekly', curWk.startDate)}
-                    className="inline-flex items-center gap-1 px-3 py-[7px] rounded-full bg-[#171e29] border border-white/16 text-[12px] font-bold text-[#f3f6fb] whitespace-nowrap shrink-0 active:scale-95 transition"
+                    onClick={() => openReview('weekly', getISOWeekKey(curWk.startDate), undefined, { autoGenerate: true })}
+                    className="inline-flex items-center gap-1 px-3 py-[7px] rounded-full bg-[#171e29] border border-[rgba(34,197,94,0.45)] text-[12px] font-bold text-[#86efac] whitespace-nowrap shrink-0 active:scale-95 transition"
                   >
-                    <Play className="w-3 h-3 fill-current" /> 週回顧
+                    <Sparkles className="w-3 h-3" /> 週回顧
                   </button>
                 ) : isCurrentWeek ? (
                   <button
@@ -579,7 +589,7 @@ export function RunTab() {
                   {isCurrentWeek ? (
                     <button
                       type="button"
-                      onClick={() => openReview('weekly', curWk.startDate)}
+                      onClick={() => openReview('weekly', getISOWeekKey(curWk.startDate), undefined, { autoGenerate: true })}
                       className="hover:text-white transition font-semibold"
                     >
                       週回顧

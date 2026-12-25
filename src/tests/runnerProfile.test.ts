@@ -104,6 +104,7 @@ test('computeEFStats and streak compute accurate metrics', () => {
     { id: 'a', date: '2026-12-22', distKm: 10, durationMin: 55, avgHR: 145 },
     { id: 'b', date: '2026-12-23', distKm: 8, durationMin: 44, avgHR: 142 },
     { id: 'c', date: '2026-12-24', distKm: 12, durationMin: 64, avgHR: 146 },
+    { id: 'd', date: '2026-12-24', distKm: 10, durationMin: 35, avgHR: 140, isIndoor: true, name: 'Treadmill Run' },
   ];
   assert.equal(computeStreakFromActivities(runs, '2026-12-24'), 3);
   const ef = computeEFStats(runs, new Date('2026-12-24T12:00:00').getTime());

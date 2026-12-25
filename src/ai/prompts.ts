@@ -1,7 +1,7 @@
 import type { AppState, EnvData, HRZones, ReviewType, RunActivity, TrainingWeek, WorkoutItem } from '../types';
 import { addDays, fmtDur, fmtPace, fmtSleep, fmtTreadmillSpeed, getISOWeekKey, todayStr } from '../core/dates';
-import { computePeriodStats, detectColdStartPeriod, getDailyPostNotesForWeek, type PeriodStats } from '../core/reviews';
-import { getDerivedMarathonPaceAndDur, getTodayFreshSleep } from '../core/runnerProfile';
+import { computePeriodStats, detectColdStartPeriod, getDailyPostNotesForWeek, normalizeWeeklyPeriodId, type PeriodStats } from '../core/reviews';
+import { getDerivedMarathonPaceAndDur, getTodayFreshSleep, isIndoorRun } from '../core/runnerProfile';
 
 const GROUNDING_RULES =
   '【教練紀律】嚴格依據以上提供的數據與課表作答；嚴禁編造未提供的感受、配速、傷病或天氣；勿與程式已排定課表（如休跑日、減量週、B 賽保護期）矛盾；無資料項目直接略過勿硬猜；切勿以未來狀態反推過去表現。';
@@ -58,6 +58,22 @@ function findWeekContainingDate(st: AppState, date: string): TrainingWeek | null
     if (!w.startDate) continue;
     const end = addDays(w.startDate, 6);
     if (date >= w.startDate && date <= end) return w;
+  }
+  return null;
+}
+
+function findWeekForReview(st: AppState, periodId: string, pastPlanIdx?: number): TrainingWeek | null {
+  const canonKey = normalizeWeeklyPeriodId(periodId);
+  if (!canonKey) return null;
+  if (pastPlanIdx != null && st.pastPlans?.[pastPlanIdx]?.weeks?.length) {
+    const ppHit = st.pastPlans[pastPlanIdx].weeks.find((w) => w.startDate && getISOWeekKey(w.startDate) === canonKey);
+    if (ppHit) return ppHit;
+  }
+  const activeHit = (st.weeks || []).find((w) => w.startDate && getISOWeekKey(w.startDate) === canonKey);
+  if (activeHit) return activeHit;
+  for (const pp of st.pastPlans || []) {
+    const hit = (pp.weeks || []).find((w) => w.startDate && getISOWeekKey(w.startDate) === canonKey);
+    if (hit) return hit;
   }
   return null;
 }
@@ -212,7 +228,7 @@ function formatMonthlyBreakdownForYear(st: AppState, year: string, todayIso: str
     if (!acts.length) continue;
     const dist = +acts.reduce((s, a) => s + (a.distKm || 0), 0).toFixed(1);
     const load = Math.round(acts.reduce((s, a) => s + (a.load || 0), 0));
-    const efRuns = acts.filter((a) => a.distKm >= 4 && a.durationMin >= 15 && a.avgHR && a.avgHR > 90);
+    const efRuns = acts.filter((a) => !isIndoorRun(a) && a.distKm >= 4 && a.durationMin >= 15 && a.avgHR && a.avgHR > 90);
     const avgEF = efRuns.length
       ? +(efRuns.reduce((s, a) => s + (a.distKm * 1000) / a.durationMin / (a.avgHR as number), 0) / efRuns.length).toFixed(2)
       : null;
@@ -331,21 +347,28 @@ export function buildReviewRaceContext(
   periodId: string,
   startDate?: string,
   endDate?: string,
-  todayIso: string = todayStr()
+  todayIso: string = todayStr(),
+  pastPlanIdx?: number
 ): string {
   const isHistorical = Boolean(endDate && endDate < todayIso);
   if (type === 'weekly') {
-    const wk = (st.weeks || []).find((w) => getISOWeekKey(w.startDate) === periodId);
+    const wk = findWeekForReview(st, periodId, pastPlanIdx);
     const racePart =
       !isHistorical && st.raceDate
         ? `目標賽事：${st.raceName || (st.raceType === 'HM' ? '半程馬拉松' : '全程馬拉松')}（${st.raceDate}），目前訓練分級 Tier ${st.planTier}。`
         : isHistorical && st.raceDate && startDate && st.raceDate >= startDate && st.raceDate <= (endDate || startDate)
           ? `本週含目標賽事：${st.raceName || st.raceType}（${st.raceDate}）。`
-          : '';
+          : !isHistorical && st.raceDate
+            ? ''
+            : wk && pastPlanIdx != null && st.pastPlans?.[pastPlanIdx]
+              ? `所屬歷史計畫：${st.pastPlans[pastPlanIdx].raceName || st.pastPlans[pastPlanIdx].raceType}（${st.pastPlans[pastPlanIdx].raceDate}，Tier ${st.pastPlans[pastPlanIdx].tier}）。`
+              : st.raceDate && startDate && startDate <= st.raceDate
+                ? `所屬備賽目標：${st.raceName || (st.raceType === 'HM' ? '半程馬拉松' : '全程馬拉松')}（${st.raceDate}），訓練分級 Tier ${st.planTier}。`
+                : '';
     if (!wk) return racePart;
     return [
       racePart,
-      `本週在計畫內為第 ${wk.weekNum} 週（${wk.subtitle}），計畫 ${wk.plannedKm} km / 實跑 ${wk.actualKm} km。`,
+      `本週在計畫內為第 ${wk.weekNum} 週（${wk.subtitle}），計畫 ${wk.plannedKm} km / 課表已匹配實跑 ${wk.actualKm} km。`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -372,19 +395,21 @@ export function buildReviewPrompt(args: {
   startDate: string;
   endDate: string;
   todayIso?: string;
+  pastPlanIdx?: number;
 }): string {
-  const { st, type, periodId, stNow, stPrev, isMtd, startDate, endDate } = args;
+  const { st, type, periodId, stNow, stPrev, isMtd, startDate, endDate, pastPlanIdx } = args;
   const todayIso = args.todayIso || todayStr();
+  const canonicalPeriodId = type === 'weekly' ? normalizeWeeklyPeriodId(periodId) : periodId;
   const isPartial = Boolean(isMtd || (startDate <= todayIso && endDate > todayIso));
   const isHistorical = endDate < todayIso;
   const isCold = detectColdStartPeriod(startDate, stNow, type, st.activities, st.wellnessSeries);
 
   const label =
     type === 'weekly'
-      ? `週回顧 ${periodId}${isPartial ? '（本週尚未結束，截至今日）' : ''}`
+      ? `週回顧 ${canonicalPeriodId}${isPartial ? '（本週尚未結束，截至今日）' : ''}`
       : type === 'monthly'
-        ? `月回顧 ${periodId}${isPartial ? '（截至今日 MTD）' : ''}`
-        : `年度回顧 ${periodId}${isPartial ? '（截至今日 YTD）' : ''}`;
+        ? `月回顧 ${canonicalPeriodId}${isPartial ? '（截至今日 MTD）' : ''}`
+        : `年度回顧 ${canonicalPeriodId}${isPartial ? '（截至今日 YTD）' : ''}`;
 
   const partialNote = isPartial
     ? `【時間進度護欄】今日為 ${todayIso}，本期區間（${startDate}～${endDate}）尚未結束；請勿以「整期未達標」責備跑者，僅就目前已發生數據評估。`
@@ -395,39 +420,56 @@ export function buildReviewPrompt(args: {
     : '';
 
   const prevLabel = type === 'weekly' ? '上週' : type === 'monthly' ? '上月' : '去年';
+  const hrzLine = formatHRZonesLine(st.hrz);
+  const paceLine =
+    st.paces?.z2 || st.paces?.t || st.paces?.v
+      ? `跑者基準配速：Z2 ${st.paces.z2 || '--'} / T ${st.paces.t || '--'} / V ${st.paces.v || '--'}`
+      : '';
+
   const blocks: string[] = [
     `你是 RunCoach 個人跑步教練，請以繁體中文撰寫精煉、專業、可執行的「${label}」（220–380 字，勿用 Markdown 表格）。`,
     partialNote,
-    buildReviewRaceContext(st, type, periodId, startDate, endDate, todayIso),
+    buildReviewRaceContext(st, type, canonicalPeriodId, startDate, endDate, todayIso, pastPlanIdx),
     coldNote,
+    [paceLine, hrzLine].filter(Boolean).join('\n'),
     formatFullStatsBlock(stNow),
     formatPrevComparison(stNow, stPrev, prevLabel),
   ];
 
+  let hasActiveUpcomingNextWeek = false;
   if (type === 'weekly') {
-    const wkNotes = getDailyPostNotesForWeek(st, periodId);
-    const wkObj = (st.weeks || []).find((w) => getISOWeekKey(w.startDate) === periodId);
+    const wkNotes = getDailyPostNotesForWeek(st, canonicalPeriodId);
+    const wkObj = findWeekForReview(st, canonicalPeriodId, pastPlanIdx);
     if (wkObj && wkObj.workouts?.length) {
+      const rateTxt =
+        wkObj.plannedKm > 0
+          ? `（計畫總量 ${wkObj.plannedKm} km / 本週實際總跑量 ${stNow.dist} km，達成率 ${Math.round((stNow.dist / wkObj.plannedKm) * 100)}%）`
+          : '';
       const planRows = wkObj.workouts.map((wo) => {
+        const indoorTag = wo.treadmillMode || (wo.realActivity && isIndoorRun(wo.realActivity)) ? '[室內] ' : '';
         const status =
           wo.date > todayIso
             ? '待執行'
-            : wo.completed || wo.realActivity
-              ? wo.realActivity
-                ? `已完成 ${wo.realActivity.distKm}km/${wo.realActivity.durationMin}分`
-                : '手動完成'
-              : '未完成';
-        return `- ${wo.date} (${wo.day})「${wo.title}」計畫 ${wo.distKm}km @ ${wo.pace}/km｜${status}`;
+            : wo.realActivity
+              ? `已完成 ${wo.realActivity.distKm}km/${wo.realActivity.durationMin}分${wo.realActivity.avgPaceSec ? ` @ ${fmtPace(wo.realActivity.avgPaceSec)}/km` : ''}${wo.realActivity.avgHR ? ` 均HR ${Math.round(wo.realActivity.avgHR)}` : ''}${wo.realActivity.rpe != null ? ` RPE ${wo.realActivity.rpe}` : ''}`
+              : wo.completed
+                ? '手動完成'
+                : '未完成';
+        const fb = wo.postFeedback ? `｜體感：「${wo.postFeedback.slice(0, 60)}」` : '';
+        return `- ${wo.date} (${wo.day}) ${indoorTag}「${wo.title}」計畫 ${wo.distKm}km @ ${wo.pace}/km｜${status}${fb}`;
       });
-      blocks.push(`本週原訂排課與執行明細：\n${planRows.join('\n')}`);
+      blocks.push(`本週原訂排課與執行明細${rateTxt}：\n${planRows.join('\n')}`);
     }
     if (wkNotes && wkNotes.lines.length) {
-      blocks.push(`本期各堂紀錄：\n${wkNotes.lines.slice(0, 10).join('\n')}`);
+      blocks.push(`本期各堂紀錄：\n${wkNotes.lines.slice(0, 12).join('\n')}`);
     }
     const nextStart = addDays(endDate, 1);
     const nextEnd = addDays(endDate, 7);
-    const nextPlanTxt = formatFuturePlanSummary(st, nextStart, nextEnd, '下一週課表', 2);
-    if (nextPlanTxt) blocks.push(nextPlanTxt);
+    const nextPlanTxt = formatFuturePlanSummary(st, nextStart, nextEnd, nextEnd >= todayIso && isHistorical ? '下一週（本週）課表' : '下一週課表', 2);
+    if (nextPlanTxt) {
+      blocks.push(nextPlanTxt);
+      if (nextEnd >= todayIso) hasActiveUpcomingNextWeek = true;
+    }
   } else if (type === 'monthly') {
     const wkTrend = formatWeeklyBreakdownForMonth(st, startDate, endDate);
     if (wkTrend) blocks.push(wkTrend);
@@ -450,9 +492,11 @@ export function buildReviewPrompt(args: {
   }
 
   blocks.push(
-    isHistorical
-      ? '請包含：1. 本期表現亮點 2. 疲勞／執行落差診斷 3. 基於當時數據總結 2 個可帶走的訓練經驗。'
-      : '請包含：1. 本期表現亮點 2. 疲勞／執行落差診斷 3. 配合後續課表排程的 2 個具體行動建議。',
+    isHistorical && !hasActiveUpcomingNextWeek
+      ? '請包含：1. 本期表現亮點（需引用實際配速、心率或跑量數字） 2. 疲勞／執行落差診斷（對應原訂課表與主觀體感） 3. 基於當時數據總結 2 個可帶走的訓練經驗。'
+      : hasActiveUpcomingNextWeek && isHistorical
+        ? '請包含：1. 上週表現亮點（需引用實際配速、心率或課表達成率） 2. 疲勞／執行落差診斷（對應原訂課表與各堂筆記） 3. 直接銜接下一週（本週）已排定課表，給出 2 個具體執行調整與注意重點。'
+        : '請包含：1. 本期表現亮點（需引用實際配速、心率或跑量數字） 2. 疲勞／執行落差診斷 3. 配合後續課表排程的 2 個具體行動建議。',
     GROUNDING_RULES,
     getAIStylePromptDirective(st)
   );

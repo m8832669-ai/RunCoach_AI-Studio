@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CloudDownload,
   CloudUpload,
@@ -17,6 +17,7 @@ import {
   fmtDur,
   fmtPace,
   fmtSleep,
+  fmtWeekDateRange,
   getISOWeekBounds,
   parsePaceToSec,
   todayStr,
@@ -26,7 +27,9 @@ import {
   detectColdStartPeriod,
   fmtTemplateShort,
   getAvailableMonths,
+  getAvailableWeeks,
   getAvailableYears,
+  normalizeWeeklyPeriodId,
 } from '../../core/reviews';
 import { computeHRZones, getPlanPaceSet, verifyPaceLadderMonotonic } from '../../core/runnerProfile';
 import { buildReviewPrompt } from '../../ai/prompts';
@@ -716,22 +719,26 @@ export function CloudConflictModal() {
 export function ReviewModal() {
   const { state, activeReviewRef, closeReview, openReview, updateState, showToast } = useApp();
   const [aiBusy, setAiBusy] = useState(false);
+  const autoGenFiredRef = useRef<string | null>(null);
+  const activeReqRef = useRef(0);
 
   const type = activeReviewRef?.type || 'weekly';
-  const periodId = activeReviewRef?.periodId || '';
+  const rawPeriodId = activeReviewRef?.periodId || '';
+  const periodId = type === 'weekly' ? normalizeWeeklyPeriodId(rawPeriodId) : rawPeriodId;
+  const pastPlanIdx = activeReviewRef?.pastPlanIdx;
 
   const { startDate, endDate, prevStart, prevEnd, isMtd, options } = useMemo(() => {
     const today = todayStr();
     if (type === 'weekly') {
       const bounds = getISOWeekBounds(periodId || today);
-      const opts = (state.weeks || []).map((w) => w.startDate);
+      const opts = getAvailableWeeks(state, today);
       return {
         startDate: bounds.start,
         endDate: bounds.end,
         prevStart: addDays(bounds.start, -7),
         prevEnd: addDays(bounds.start, -1),
         isMtd: bounds.end > today,
-        options: Array.from(new Set([periodId, ...opts].filter(Boolean))),
+        options: Array.from(new Set([periodId, ...opts].filter(Boolean))).sort().reverse(),
       };
     }
     if (type === 'monthly') {
@@ -754,7 +761,7 @@ export function ReviewModal() {
     const end = `${y}-12-31`;
     const py = String(Number(y) - 1);
     return { startDate: start, endDate: end, prevStart: `${py}-01-01`, prevEnd: `${py}-12-31`, isMtd: end > today, options: opts };
-  }, [type, periodId, state.activities, state.weeks]);
+  }, [type, periodId, state]);
 
   const actsNow = useMemo(() => state.activities.filter((a) => a.date >= startDate && a.date <= endDate), [state.activities, startDate, endDate]);
   const actsPrev = useMemo(() => state.activities.filter((a) => a.date >= prevStart && a.date <= prevEnd), [state.activities, prevStart, prevEnd]);
@@ -768,20 +775,21 @@ export function ReviewModal() {
     [startDate, stNow, type, state.activities, state.wellnessSeries]
   );
 
-  if (!activeReviewRef) return null;
-
   const cacheKey = `${type}_${periodId}`;
-  const cached = state.reviews?.[cacheKey];
+  const cached = state.reviews?.[cacheKey] || (type === 'weekly' && startDate ? state.reviews?.[`weekly_${startDate}`] : undefined);
   const hrTotal = stNow.hrZones ? stNow.hrZones.reduce((s, n) => s + n, 0) : 0;
 
-  const handleGenReview = async () => {
+  const handleGenReview = useCallback(async () => {
+    if (!periodId) return;
+    const reqId = ++activeReqRef.current;
+    const targetKey = cacheKey;
     setAiBusy(true);
     try {
-      const prompt = buildReviewPrompt({ st: state, type, periodId, stNow, stPrev, isMtd, startDate, endDate });
+      const prompt = buildReviewPrompt({ st: state, type, periodId, stNow, stPrev, isMtd, startDate, endDate, pastPlanIdx });
       const res = await callGemini(state, prompt);
       updateState(
         (d) => {
-          d.reviews[cacheKey] = {
+          d.reviews[targetKey] = {
             text: res.text,
             createdAt: new Date().toLocaleString('zh-TW', { hour12: false }),
             model: res.model,
@@ -791,11 +799,25 @@ export function ReviewModal() {
         { markCloudDirty: true }
       );
     } catch (e) {
-      showToast(e instanceof Error ? e.message : '回顧產生失敗');
+      if (activeReqRef.current === reqId) {
+        showToast(e instanceof Error ? e.message : '回顧產生失敗');
+      }
     } finally {
-      setAiBusy(false);
+      if (activeReqRef.current === reqId) {
+        setAiBusy(false);
+      }
     }
-  };
+  }, [cacheKey, endDate, isMtd, pastPlanIdx, periodId, showToast, stNow, stPrev, startDate, state, type, updateState]);
+
+  useEffect(() => {
+    if (!activeReviewRef?.autoGenerate || !periodId || cached?.text) return;
+    const tokenKey = `${cacheKey}_${activeReviewRef.openToken ?? ''}`;
+    if (autoGenFiredRef.current === tokenKey) return;
+    autoGenFiredRef.current = tokenKey;
+    void handleGenReview();
+  }, [activeReviewRef?.autoGenerate, activeReviewRef?.openToken, cacheKey, cached?.text, handleGenReview, periodId]);
+
+  if (!activeReviewRef) return null;
 
   return (
     <ModalShell
@@ -825,9 +847,12 @@ export function ReviewModal() {
             onChange={(e) => openReview(type, e.target.value)}
             className="h-9 rounded-xl bg-[#171e29] border border-white/15 px-3 text-xs text-slate-100 tabular-nums"
           >
-            {options.map((o) => (
-              <option key={o} value={o}>{o}</option>
-            ))}
+            {options.map((o) => {
+              const label = type === 'weekly' ? `${o} (${fmtWeekDateRange(getISOWeekBounds(o).start)})` : o;
+              return (
+                <option key={o} value={o}>{label}</option>
+              );
+            })}
           </select>
         </div>
 

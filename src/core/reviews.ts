@@ -8,7 +8,8 @@ import type {
   WorkoutItem,
 } from '../types';
 import { LEGACY_SHOE_TAG_TO_CAT, WEEK_DAYS_MON } from './constants';
-import { addDays, getISOWeekKey, todayStr } from './dates';
+import { addDays, fmtPace, getISOWeekKey, todayStr } from './dates';
+import { isIndoorRun } from './runnerProfile';
 
 export interface PeriodStats {
   count: number;
@@ -41,7 +42,7 @@ export function computePeriodStats(
   const longest = acts.length ? [...acts].sort((a, b) => (b.distKm || 0) - (a.distKm || 0))[0] : null;
   const hardest = acts.length ? [...acts].sort((a, b) => (b.load || 0) - (a.load || 0))[0] : null;
 
-  const efRuns = acts.filter((a) => a.distKm >= 4 && a.durationMin >= 15 && a.avgHR && a.avgHR > 90);
+  const efRuns = acts.filter((a) => !isIndoorRun(a) && a.distKm >= 4 && a.durationMin >= 15 && a.avgHR && a.avgHR > 90);
   const avgEF = efRuns.length
     ? +(efRuns.reduce((s, a) => s + (a.distKm * 1000) / a.durationMin / (a.avgHR as number), 0) / efRuns.length).toFixed(2)
     : null;
@@ -140,9 +141,35 @@ export function getAvailableYears(activities: RunActivity[], todayIso: string = 
   return Array.from(set).sort().reverse();
 }
 
+export function normalizeWeeklyPeriodId(weekKeyOrDate: string): string {
+  const s = String(weekKeyOrDate || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-W\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return getISOWeekKey(s);
+  return s;
+}
+
+export function getAvailableWeeks(state: AppState, todayIso: string = todayStr()): string[] {
+  const set = new Set<string>([getISOWeekKey(todayIso)]);
+  (state.weeks || []).forEach((w) => {
+    if (w.startDate) set.add(getISOWeekKey(w.startDate));
+  });
+  (state.pastPlans || []).forEach((pp) => {
+    (pp.weeks || []).forEach((w) => {
+      if (w.startDate) set.add(getISOWeekKey(w.startDate));
+    });
+  });
+  (state.activities || []).forEach((a) => {
+    if (a.date) set.add(getISOWeekKey(a.date));
+  });
+  return Array.from(set).filter(Boolean).sort().reverse();
+}
+
 export function getDailyPostNotesForWeek(state: AppState, weekKey: string) {
-  const inWk = (dt: string | undefined) => Boolean(dt && getISOWeekKey(dt) === weekKey);
+  const canonKey = normalizeWeeklyPeriodId(weekKey);
+  const inWk = (dt: string | undefined) => Boolean(dt && getISOWeekKey(dt) === canonKey);
   const seenAct = new Set<string>();
+  const seenWoFeedback = new Set<string>();
   const dailyNotes: string[] = [];
 
   Object.values(state.activityArchive || {}).forEach((rec) => {
@@ -160,21 +187,32 @@ export function getDailyPostNotesForWeek(state: AppState, weekKey: string) {
   allWos.forEach((wo) => {
     if (!inWk(wo.date)) return;
     const aid = wo.realActivity?.id;
-    if (aid && seenAct.has(aid)) return;
-    if (wo.aiPostCache?.text) {
+    const woKey = `${wo.date}_${wo.id}`;
+    const noteParts: string[] = [];
+    if (wo.aiPostCache?.text && !(aid && seenAct.has(aid))) {
       if (aid) seenAct.add(aid);
-      dailyNotes.push(`- ${wo.date}「${wo.title}」每日講評摘要：${wo.aiPostCache.text.slice(0, 260)}`);
+      noteParts.push(`每日講評摘要：${wo.aiPostCache.text.slice(0, 260)}`);
+    }
+    if (wo.postFeedback && !seenWoFeedback.has(woKey)) {
+      seenWoFeedback.add(woKey);
+      noteParts.push(`跑者主觀體感：${wo.postFeedback.slice(0, 140)}`);
+    }
+    if (noteParts.length) {
+      dailyNotes.push(`- ${wo.date}「${wo.title}」${noteParts.join('｜')}`);
     }
   });
 
   const rawFallbacks = (state.activities || [])
     .filter((a) => inWk(a.date) && (!a.id || !seenAct.has(a.id)))
-    .map(
-      (a) =>
-        `- ${a.date}「${a.name || 'Run'}」${a.distKm}km / ${a.durationMin}分 / 負荷 ${a.load || 0}${
-          a.avgHR ? ` / 均心率 ${Math.round(a.avgHR)}` : ''
-        }${a.rpe != null ? ` / RPE ${a.rpe}` : ''}（無單堂日評，以原始數據補位）`
-    );
+    .sort((a, b) => (a.date || '').localeCompare(b.date || ''))
+    .map((a) => {
+      const indoorTag = isIndoorRun(a) ? '（室內）' : '';
+      const paceTag = a.avgPaceSec ? ` @ ${fmtPace(a.avgPaceSec)}/km` : '';
+      const decoupleTag = a.decoupling != null ? ` / 心率漂移 ${a.decoupling.toFixed(1)}%` : '';
+      return `- ${a.date}「${a.name || 'Run'}」${indoorTag}${a.distKm}km / ${a.durationMin}分${paceTag} / 負荷 ${a.load || 0}${
+        a.avgHR ? ` / 均心率 ${Math.round(a.avgHR)}` : ''
+      }${decoupleTag}${a.rpe != null ? ` / RPE ${a.rpe}` : ''}${a.feel != null ? ` / 體感 ${a.feel}` : ''}（以實跑數據補位）`;
+    });
 
   return { noteCount: dailyNotes.length, lines: [...dailyNotes, ...rawFallbacks] };
 }

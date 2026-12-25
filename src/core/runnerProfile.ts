@@ -352,7 +352,7 @@ export function computeEFStats(
   nowMs: number = Date.now()
 ): { ef: number | null; deltaPct: number | null; series: EFSeriesPoint[] } {
   const withHR = runs.filter(
-    (a) => a.distKm >= 4 && a.durationMin >= 15 && a.avgHR && a.avgHR > 90
+    (a) => !isIndoorRun(a) && a.distKm >= 4 && a.durationMin >= 15 && a.avgHR && a.avgHR > 90
   );
   if (!withHR.length) return { ef: null, deltaPct: null, series: [] };
   const items = withHR
