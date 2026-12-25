@@ -4,15 +4,21 @@ import { applyWeeklyCoachSettlement, clampCoachCalibration } from '../core/calib
 import { addDays } from '../core/dates';
 import { getPlanPaceSet } from '../core/runnerProfile';
 import {
+  applyEasyPacePreset,
   buildProgressionStepPaces,
   buildTrainingPlan,
   calcStepsExactKm,
   calcStepsExactMin,
+  evaluatePlanCapacity,
+  getRecoveryDurCapMin,
   getWorkoutHighIntensityMin,
   getWorkoutQualityWorkMin,
+  hasRealPaceData,
+  inferEasyPacePresetKey,
   rebuildFutureKeepingCompleted,
   recomputeWeekLedgers,
   refreshPlanMetadata,
+  suggestAddOneDayTemplate,
 } from '../core/scheduler';
 import { emptyState } from '../services/storage';
 
@@ -212,7 +218,7 @@ test('rebuildFutureKeepingCompleted handles extending plan and moving B-race wit
   assert.equal(st.weeks[0].workouts.some((x) => x.title === 'KEEP_DONE'), true);
 });
 
-test('easy_strides matches step km/min, recovery stays <= 45m, and 7-day LR share stays capped', () => {
+test('easy_strides matches step km/min, recovery follows tiered cap, and 7-day LR share stays capped', () => {
   const st = makeBaseState('FM', 16, ['週一', '週二', '週三', '週四', '週五', '週六', '週日'], 'intense');
   st.initMileage = '70';
   st.initLongRun = '22';
@@ -228,7 +234,8 @@ test('easy_strides matches step km/min, recovery stays <= 45m, and 7-day LR shar
         assert.ok(Math.abs(sMin - wo.durationMin) <= 1, `easy_strides min mismatch: ${wo.durationMin} vs ${sMin}`);
       }
       if (wo.role === 'recovery') {
-        assert.ok(wo.durationMin <= 45, `recovery bloated: ${wo.durationMin}m`);
+        const cap = getRecoveryDurCapMin(w.plannedKm, { isDeload: w.isDeload, isTaper: w.phaseKey === 'taper' });
+        assert.ok(wo.durationMin <= cap, `recovery bloated: ${wo.durationMin}m > cap ${cap}m (wk ${w.plannedKm}k)`);
       }
       if (w.phaseKey !== 'race' && w.phaseKey !== 'taper' && wo.type === 'long') {
         assert.ok(wo.distKm / w.plannedKm <= 0.28, `7-day LR share too high: ${((wo.distKm / w.plannedKm) * 100).toFixed(1)}%`);
@@ -446,4 +453,117 @@ test('pre-LR aerobic WU/CD padding unlocks 4-day 55km FM progression while 3-day
   buildTrainingPlan(st3, { isFreshCreate: false, todayIso: '2026-12-25' });
   assert.ok(st3.planCapacityWarning && st3.planCapacityWarning.length > 0, '3-day 55k FM must still emit capacity warning');
 });
+
+test('tiered recovery cap scales with weekly volume while keeping deload, taper, and B-race lock strict', () => {
+  assert.equal(getRecoveryDurCapMin(40), 45);
+  assert.equal(getRecoveryDurCapMin(59.9), 45);
+  assert.equal(getRecoveryDurCapMin(60), 60);
+  assert.equal(getRecoveryDurCapMin(84.9), 60);
+  assert.equal(getRecoveryDurCapMin(85), 75);
+  assert.equal(getRecoveryDurCapMin(95, { isDeload: true }), 35);
+  assert.equal(getRecoveryDurCapMin(95, { isTaper: true }), 35);
+  assert.equal(getRecoveryDurCapMin(95, { isPostRaceLock: true }), 45);
+
+  const high = makeBaseState('FM', 16, ['週一', '週二', '週三', '週四', '週六', '週日'], 'intense');
+  high.weekTemplate = ['easy', 'quality1', 'easy', 'quality2', 'rest', 'easy', 'long'];
+  high.initMileage = '72';
+  high.initLongRun = '20';
+  high.paces = { z2: '5:40', t: '4:35', v: '4:10', source: 'test' };
+  const wks = buildTrainingPlan(high, { isFreshCreate: false, todayIso: '2026-12-25' });
+  let maxNormalRecMin = 0;
+  for (const w of wks) {
+    for (const wo of w.workouts) {
+      if (wo.role === 'recovery') {
+        const cap = getRecoveryDurCapMin(w.plannedKm, { isDeload: w.isDeload, isTaper: w.phaseKey === 'taper' });
+        assert.ok(wo.durationMin <= cap, `W${w.weekNum} recovery ${wo.durationMin}m exceeded cap ${cap}m (wk ${w.plannedKm}k)`);
+        if (!w.isDeload && w.phaseKey !== 'taper' && w.phaseKey !== 'race' && wo.durationMin > maxNormalRecMin) {
+          maxNormalRecMin = wo.durationMin;
+        }
+      }
+    }
+  }
+  assert.ok(maxNormalRecMin > 45, `high-volume recovery run should scale above 45m, got ${maxNormalRecMin}m`);
+});
+
+test('easy pace presets and evaluatePlanCapacity enforce hard caps and monotonic day/pace scaling', () => {
+  assert.equal(hasRealPaceData({ z2: '', t: '', v: '', source: '尚未同步' }), false);
+  const mod = applyEasyPacePreset('moderate');
+  assert.equal(mod.source, '初始估算');
+  assert.equal(hasRealPaceData(mod), false);
+  assert.equal(inferEasyPacePresetKey(mod), 'moderate');
+  assert.equal(hasRealPaceData({ z2: '6:00', t: '5:00', v: '4:30', source: 'Intervals.icu' }), true);
+
+  const tpl3 = ['rest', 'quality1', 'rest', 'easy', 'rest', 'rest', 'long'] as const;
+  const tpl4 = ['rest', 'quality1', 'rest', 'easy', 'rest', 'easy', 'long'] as const;
+  const tpl4Rec = ['easy', 'quality1', 'rest', 'easy', 'rest', 'rest', 'long'] as const;
+  const tpl5 = ['easy', 'quality1', 'rest', 'easy', 'rest', 'quality2', 'long'] as const;
+
+  const evalFor = (tpl: readonly string[], key: 'unknown' | 'relaxed' | 'moderate' | 'fast', initKm: number, initLr: number) => {
+    const p = applyEasyPacePreset(key);
+    const paces = getPlanPaceSet({ raceType: 'FM', paces: p, raceDate: '2027-04-18', bRaceDate: '', intensity: 'balanced', wellness: emptyState().wellness });
+    return evaluatePlanCapacity({
+      raceType: 'FM',
+      intensity: 'balanced',
+      weekTemplate: [...tpl] as any,
+      initMileage: initKm,
+      initLongRun: initLr,
+      paces,
+      hasRealPace: hasRealPaceData(p),
+    });
+  };
+
+  const c3 = evalFor(tpl3, 'unknown', 55, 16);
+  const c4 = evalFor(tpl4Rec, 'unknown', 55, 16);
+  const c5 = evalFor(tpl5, 'unknown', 55, 16);
+  assert.equal(c3.ok, false);
+  assert.equal(c4.ok, false);
+  assert.ok(c4.hasRecoverySlot);
+  assert.ok(c3.maxSafeInitKm < c4.maxSafeInitKm && c4.maxSafeInitKm < c5.maxSafeInitKm, `caps not monotonic: ${c3.maxSafeInitKm}, ${c4.maxSafeInitKm}, ${c5.maxSafeInitKm}`);
+  assert.equal(c5.ok, true);
+
+  // Fast pace preset raises 4-day cap cleanly above conservative unknown baseline
+  const c4Fast = evalFor(tpl4, 'fast', 55, 18);
+  assert.ok(c4Fast.maxSafeInitKm > c4.maxSafeInitKm);
+  assert.equal(c4Fast.ok, true);
+
+  // Share cap blocks absurd long run relative to weekly volume
+  const badLr = evalFor(tpl4, 'unknown', 30, 22);
+  assert.equal(badLr.ok, false);
+  assert.ok(badLr.blockers.some((b) => b.code === 'long_run_over_share'));
+
+  // Suggested +1 day adds a running day avoiding the day after long run
+  const bumped = suggestAddOneDayTemplate([...tpl4] as any);
+  assert.ok(bumped);
+  assert.equal(bumped!.filter((r) => r !== 'rest').length, 5);
+  assert.equal(bumped![0], 'rest');
+});
+
+test('late pace upgrade rebuilds future workouts while keeping completed and past workouts intact', () => {
+  const st = makeBaseState('FM', 12, ['週二', '週四', '週六', '週日'], 'balanced');
+  st.initMileage = '44';
+  st.initLongRun = '14';
+  st.paces = applyEasyPacePreset('unknown');
+  st.weeks = buildTrainingPlan(st, { isFreshCreate: true, todayIso: '2026-12-21' });
+
+  // Complete the first workout on 2026-12-22
+  const firstWo = st.weeks[0].workouts[0];
+  firstWo.completed = true;
+  const origCompletedTitle = firstWo.title;
+  const origCompletedPace = firstWo.paceSec;
+
+  // Simulate late Intervals.icu sync replacing unknown pace with real faster pace
+  st.paces = { z2: '5:45', t: '4:45', v: '4:20', source: 'Intervals.icu 門檻配速' };
+  rebuildFutureKeepingCompleted(st, { todayIso: '2026-12-23' });
+
+  const afterFirst = st.weeks[0].workouts.find((x) => x.date === firstWo.date);
+  assert.ok(afterFirst);
+  assert.equal(afterFirst!.completed, true);
+  assert.equal(afterFirst!.title, origCompletedTitle);
+  assert.equal(afterFirst!.paceSec, origCompletedPace);
+
+  const futureEasy = st.weeks[2].workouts.find((x) => x.role === 'easy_pure' || x.role === 'easy_strides');
+  assert.ok(futureEasy);
+  assert.equal(futureEasy!.paceSec, 345, `future easy workout should use newly synced 5:45/km pace, got ${futureEasy!.paceSec}`);
+});
+
 

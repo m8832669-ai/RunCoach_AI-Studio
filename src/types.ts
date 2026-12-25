@@ -384,6 +384,7 @@ export interface AppState {
   lastSettledWeekKey: string;
   lastPaceUpgradeDate: string;
   planCapacityWarning: string;
+  paceSyncNotice?: string;
   runDays: string[];
   weekTemplate: WeekTemplateRole[];
   onboardingDone: boolean;

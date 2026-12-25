@@ -1,9 +1,16 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { fmtDur } from '../../core/dates';
-import { determineTier, getDerivedMarathonPaceAndDur } from '../../core/runnerProfile';
+import { determineTier, getDerivedMarathonPaceAndDur, getPlanPaceSet } from '../../core/runnerProfile';
+import {
+  applyEasyPacePreset,
+  evaluatePlanCapacity,
+  hasRealPaceData,
+  inferEasyPacePresetKey,
+} from '../../core/scheduler';
 import { WeekTemplateEditor } from '../shared/WeekTemplateEditor';
 import { WorkoutBadge } from '../shared/Primitives';
+import { CapacityGuardrailCard } from '../shared/CapacityGuardrailCard';
 import type { IntensityLevel, RaceType } from '../../types';
 
 export function SettingsTab() {
@@ -21,6 +28,22 @@ export function SettingsTab() {
   const mp = getDerivedMarathonPaceAndDur(state);
   const tier = determineTier(state.raceType, mp.durMin);
   const hasPlan = Boolean(state.weeks && state.weeks.length > 0);
+  const hasRealPace = hasRealPaceData(state.paces);
+  const previewPaces = useMemo(() => getPlanPaceSet(state), [state]);
+  const pacePresetKey = inferEasyPacePresetKey(state.paces);
+  const capacityEval = useMemo(
+    () =>
+      evaluatePlanCapacity({
+        raceType: state.raceType,
+        intensity: state.intensity,
+        weekTemplate: state.weekTemplate,
+        initMileage: Math.max(0, Number(state.initMileage) || 0),
+        initLongRun: Math.max(0, Number(state.initLongRun) || 0),
+        paces: previewPaces,
+        hasRealPace,
+      }),
+    [state.raceType, state.intensity, state.weekTemplate, state.initMileage, state.initLongRun, previewPaces, hasRealPace]
+  );
 
   return (
     <div className="animate-fade-in">
@@ -28,6 +51,20 @@ export function SettingsTab() {
       <div className="text-[13px] text-[#8b96a8] mx-[2px] mb-3">
         調整目標賽事、難度與每週排程，系統將即時重算未來課表
       </div>
+
+      {/* Auto-rebuild explanation banner after late Intervals.icu sync */}
+      {state.paceSyncNotice ? (
+        <div className="bg-[rgba(56,189,248,0.14)] border border-[rgba(56,189,248,0.45)] rounded-[14px] px-3 py-[10px] text-[12px] text-[#bae6fd] mb-3 leading-[1.5] flex items-start justify-between gap-2">
+          <span>{state.paceSyncNotice}</span>
+          <button
+            type="button"
+            onClick={() => updateState((d) => { d.paceSyncNotice = ''; })}
+            className="text-[11px] font-extrabold text-[#7dd3fc] shrink-0 whitespace-nowrap"
+          >
+            知道了
+          </button>
+        </div>
+      ) : null}
 
       {/* Plan Capacity Warning Banner (60km cap / residual W1 explanation) */}
       {state.planCapacityWarning ? (
@@ -142,6 +179,26 @@ export function SettingsTab() {
             />
           </div>
         </div>
+        {hasPlan || state.initMileage ? (
+          <CapacityGuardrailCard
+            evalResult={capacityEval}
+            easyPaceSec={previewPaces.easySec}
+            hasRealPace={hasRealPace}
+            pacePresetKey={pacePresetKey}
+            onChangePacePreset={(key) =>
+              updateState((d) => {
+                d.paces = applyEasyPacePreset(key);
+                d.planDirty = true;
+              })
+            }
+            intensity={state.intensity}
+            onApplyMileage={(km) => updateState((d) => { d.initMileage = String(km); d.planDirty = true; })}
+            onApplyLongRun={(km) => updateState((d) => { d.initLongRun = String(km); d.planDirty = true; })}
+            onApplyAddDay={(tpl) => updateWeekTemplate(tpl)}
+            onApplyIntensity={(lvl) => updateState((d) => { d.intensity = lvl; d.planDirty = true; })}
+            selectId="set-pacePreset"
+          />
+        ) : null}
         <div className="inline-flex items-center gap-[6px] px-[11px] py-[5px] rounded-full bg-[rgba(34,197,94,0.14)] border border-[rgba(34,197,94,0.35)] text-[#22c55e] text-[11.5px] font-extrabold">
           自動選課引擎 · Tier {tier}
         </div>
@@ -233,12 +290,19 @@ export function SettingsTab() {
 
       {/* Sticky Dirty Float Bar (v15.3.2) */}
       {state.planDirty ? (
-        <div className="sticky bottom-[calc(82px+env(safe-area-inset-bottom,0px))] z-[55] bg-[rgba(20,25,34,0.96)] backdrop-blur-[14px] border border-[rgba(245,158,11,0.6)] rounded-[16px] px-3 py-[10px] mt-3 flex items-center justify-between gap-[10px] shadow-[0_12px_30px_rgba(0,0,0,0.6)]">
-          <span className="text-[12px] text-[#fde68a] font-bold">排課設定已變更，請套用重算</span>
+        <div
+          className={`sticky bottom-[calc(82px+env(safe-area-inset-bottom,0px))] z-[55] bg-[rgba(20,25,34,0.96)] backdrop-blur-[14px] border rounded-[16px] px-3 py-[10px] mt-3 flex items-center justify-between gap-[10px] shadow-[0_12px_30px_rgba(0,0,0,0.6)] ${
+            capacityEval.ok ? 'border-[rgba(245,158,11,0.6)]' : 'border-[rgba(244,63,94,0.6)]'
+          }`}
+        >
+          <span className={`text-[12px] font-bold ${capacityEval.ok ? 'text-[#fde68a]' : 'text-[#fda4af]'}`}>
+            {capacityEval.ok ? '排課設定已變更，請套用重算' : '設定超出安全上限，請先修正再套用'}
+          </span>
           <button
             type="button"
+            disabled={!capacityEval.ok}
             onClick={() => rebuildPlanFromSettings(false)}
-            className="px-4 py-2 rounded-full bg-[#22c55e] text-[#052e16] text-[12px] font-extrabold whitespace-nowrap shrink-0 active:scale-95 transition"
+            className="px-4 py-2 rounded-full bg-[#22c55e] text-[#052e16] text-[12px] font-extrabold whitespace-nowrap shrink-0 active:scale-95 transition disabled:opacity-40 disabled:cursor-not-allowed"
           >
             套用並重算
           </button>

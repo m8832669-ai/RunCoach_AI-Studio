@@ -39,6 +39,7 @@ export function emptyState(): AppState {
     lastSettledWeekKey: '',
     lastPaceUpgradeDate: '',
     planCapacityWarning: '',
+    paceSyncNotice: '',
     runDays: ['週二', '週四', '週六', '週日'],
     weekTemplate: ['rest', 'quality1', 'rest', 'easy', 'rest', 'quality2', 'long'],
     onboardingDone: false,

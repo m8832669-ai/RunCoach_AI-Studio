@@ -4,13 +4,23 @@ import type { IntensityLevel, RaceType, WeekTemplateRole, WorkoutItem } from '..
 import { useApp } from '../../context/AppContext';
 import { WEEK_DAYS_MON } from '../../core/constants';
 import { addDays, fmtDur, fmtWeekDateRange, getISOWeekKey, getMondayOfWeek, todayStr } from '../../core/dates';
-import { buildTrainingPlan, recomputeWeekLedgers } from '../../core/scheduler';
+import {
+  applyEasyPacePreset,
+  buildTrainingPlan,
+  evaluatePlanCapacity,
+  hasRealPaceData,
+  inferEasyPacePresetKey,
+  recomputeWeekLedgers,
+  type EasyPacePresetKey,
+} from '../../core/scheduler';
+import { getPlanPaceSet } from '../../core/runnerProfile';
 import { archiveCurrentPlan } from '../../services/storage';
 import { autoPushPlanToIntervals } from '../../services/intervals';
 import { buildTemplateFromRunDays, normalizeRunDaysState } from '../../core/reviews';
 import { getTempTodayGpsLocation } from '../../services/weather';
 import { ModalShell, SecretInput, WorkoutBadge } from '../shared/Primitives';
 import { WeekTemplateEditor } from '../shared/WeekTemplateEditor';
+import { CapacityGuardrailCard } from '../shared/CapacityGuardrailCard';
 
 export function OnboardingModal() {
   const {
@@ -55,6 +65,7 @@ export function OnboardingModal() {
   const [template, setTemplate] = useState<WeekTemplateRole[]>(
     state.weekTemplate?.length === 7 ? [...state.weekTemplate] : buildTemplateFromRunDays(state.runDays)
   );
+  const [pacePreset, setPacePreset] = useState<EasyPacePresetKey>(() => inferEasyPacePresetKey(state.paces));
   const [errMsg, setErrMsg] = useState('');
 
   useEffect(() => {
@@ -108,6 +119,33 @@ export function OnboardingModal() {
     }
   };
 
+  const hasRealPace = hasRealPaceData(state.paces);
+  const previewPaces = useMemo(() => {
+    const effPaces = hasRealPace ? state.paces : applyEasyPacePreset(pacePreset);
+    return getPlanPaceSet({
+      raceType,
+      paces: effPaces,
+      raceDate,
+      bRaceDate: showBRace ? bRaceDate : '',
+      intensity,
+      wellness: state.wellness,
+    });
+  }, [hasRealPace, state.paces, pacePreset, raceType, raceDate, showBRace, bRaceDate, intensity, state.wellness]);
+
+  const capacityEval = useMemo(
+    () =>
+      evaluatePlanCapacity({
+        raceType,
+        intensity,
+        weekTemplate: template,
+        initMileage: Math.max(0, Number(initMileage) || 0),
+        initLongRun: Math.max(0, Number(initLongRun) || 0),
+        paces: previewPaces,
+        hasRealPace,
+      }),
+    [raceType, intensity, template, initMileage, initLongRun, previewPaces, hasRealPace]
+  );
+
   const bRaceWeekHint = useMemo(() => {
     if (!showBRace || !bRaceDate) return '';
     const today = todayStr();
@@ -138,6 +176,11 @@ export function OnboardingModal() {
       setErrMsg('目標賽事日期需晚於今日');
       return;
     }
+    if (!capacityEval.ok) {
+      setErrMsg(capacityEval.blockers[0]?.message || '目前跑量設定超出安全範圍，請先調整');
+      return;
+    }
+    setErrMsg('');
     const next = JSON.parse(JSON.stringify(state)) as typeof state;
     if (isNewPlan && next.weeks.length) {
       archiveCurrentPlan(next, 'cancelled');
@@ -157,6 +200,10 @@ export function OnboardingModal() {
     next.intensity = intensity;
     next.initMileage = String(Math.max(10, Number(initMileage) || 35));
     next.initLongRun = String(Math.max(6, Number(initLongRun) || 12));
+    if (!hasRealPaceData(next.paces)) {
+      next.paces = applyEasyPacePreset(pacePreset);
+    }
+    next.paceSyncNotice = '';
     if (showBRace && bRaceDate && bRaceDate > todayStr() && bRaceDate < raceDate) {
       next.bRace = bRace.trim() || 'B 級賽事';
       next.bRaceDate = bRaceDate;
@@ -438,6 +485,32 @@ export function OnboardingModal() {
                 </div>
               </div>
 
+              <CapacityGuardrailCard
+                evalResult={capacityEval}
+                easyPaceSec={previewPaces.easySec}
+                hasRealPace={hasRealPace}
+                pacePresetKey={pacePreset}
+                onChangePacePreset={setPacePreset}
+                intensity={intensity}
+                onApplyMileage={(km) => {
+                  setInitMileage(String(km));
+                  setErrMsg('');
+                }}
+                onApplyLongRun={(km) => {
+                  setInitLongRun(String(km));
+                  setErrMsg('');
+                }}
+                onApplyAddDay={(nextTpl) => {
+                  setTemplate(nextTpl);
+                  setErrMsg('');
+                }}
+                onApplyIntensity={(lvl) => {
+                  setIntensity(lvl);
+                  setErrMsg('');
+                }}
+                selectId="obPacePreset"
+              />
+
               {/* Optional B-Race Toggle */}
               <div className="pt-2 border-t border-white/8 space-y-2.5">
                 <button
@@ -502,8 +575,9 @@ export function OnboardingModal() {
               ) : null}
               <button
                 type="button"
+                disabled={!capacityEval.ok}
                 onClick={handleFinish}
-                className="flex-[2] h-12 rounded-full bg-emerald-500 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-1.5 hover:bg-emerald-400"
+                className="flex-[2] h-12 rounded-full bg-emerald-500 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-1.5 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Check className="w-4 h-4" /> 產生專屬訓練計畫
               </button>

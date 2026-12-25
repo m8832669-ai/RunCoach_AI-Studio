@@ -14,6 +14,8 @@ import { buildTemplateFromRunDays, findMatchingShoe, normalizeRunDaysState, norm
 import { computeReadiness, determineTier, getDerivedMarathonPaceAndDur, getPlanPaceSet, verifyPaceLadderMonotonic } from '../core/runnerProfile';
 import {
   buildTrainingPlan,
+  evaluatePlanCapacity,
+  hasRealPaceData,
   rebuildFutureKeepingCompleted,
   recomputeWeekLedgers,
   refreshPlanMetadata,
@@ -600,6 +602,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const rebuildPlanFromSettings = useCallback(
     (isFresh = false) => {
+      const cur = cloneState(stateRef.current);
+      normalizeRunDaysState(cur);
+      const previewPaces = getPlanPaceSet(cur);
+      const capCheck = evaluatePlanCapacity({
+        raceType: cur.raceType,
+        intensity: cur.intensity,
+        weekTemplate: cur.weekTemplate,
+        initMileage: Math.max(0, Number(cur.initMileage) || 0),
+        initLongRun: Math.max(0, Number(cur.initLongRun) || 0),
+        paces: previewPaces,
+        hasRealPace: hasRealPaceData(cur.paces),
+      });
+      if (!capCheck.ok && (cur.initMileage || cur.initLongRun)) {
+        showToast(capCheck.blockers[0]?.message || '目前跑量設定超出安全上限，請先調整');
+        return;
+      }
       updateState(
         (d) => {
           if (isFresh && d.weeks.length) {
@@ -619,6 +637,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             applyWeeklyCoachSettlement(d);
           }
           d.planDirty = false;
+          d.paceSyncNotice = '';
         },
         { markCloudDirty: true }
       );
@@ -636,15 +655,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSyncStatus('busy');
       setSyncLabel('同步中…');
       try {
+        const prevPaces = { ...(stateRef.current.paces || { z2: '', t: '', v: '', source: '尚未同步' }) };
+        const wasEstimatedOrEmpty = !hasRealPaceData(prevPaces);
         const next = await syncIntervalsICU(cloneState(stateRef.current));
-        if (next.weeks?.length) {
+        const nowHasReal = hasRealPaceData(next.paces);
+        const pacesChanged =
+          prevPaces.z2 !== next.paces.z2 || prevPaces.t !== next.paces.t || prevPaces.v !== next.paces.v;
+        let autoRebuilt = false;
+
+        if (next.weeks?.length && wasEstimatedOrEmpty && nowHasReal && pacesChanged) {
+          rebuildFutureKeepingCompleted(next);
+          autoLinkRunCoachActivities(next);
+          next.weeks.forEach((w) => recomputeWeekLedgers(w, next.raceType));
+          applyWeeklyCoachSettlement(next);
+          next.planDirty = false;
+          const paceTag = [
+            next.paces.z2 ? `Z2 ${next.paces.z2}` : '',
+            next.paces.t ? `T ${next.paces.t}` : '',
+          ]
+            .filter(Boolean)
+            .join('／');
+          next.paceSyncNotice = `已依 Intervals.icu 真實配速（${paceTag || '最新同步值'}）自動重算未來課表，過去日期與已完成紀錄均已完整保留。`;
+          autoRebuilt = true;
+        } else if (next.weeks?.length) {
           next.weeks.forEach((w) => recomputeWeekLedgers(w, next.raceType));
           applyWeeklyCoachSettlement(next);
         }
         commitState(next, { markCloudDirty: true });
         setSyncStatus('ok');
         setSyncLabel(`已同步 ${next.lastSync}`);
-        if (!silent) showToast(`同步完成：${next.activities.length} 筆紀錄`);
+        if (autoRebuilt) {
+          showToast('已取得真實配速並自動重算未來課表');
+        } else if (!silent) {
+          showToast(`同步完成：${next.activities.length} 筆紀錄`);
+        }
       } catch (e) {
         const msg = e instanceof Error ? e.message : '同步失敗';
         updateState((d) => {

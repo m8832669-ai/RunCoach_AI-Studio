@@ -17,6 +17,7 @@ export function RunTab() {
   const {
     state,
     selectWeek,
+    updateState,
     openWorkout,
     openReview,
     openOnboardingModal,
@@ -413,6 +414,23 @@ export function RunTab() {
               );
             })}
           </div>
+
+          {/* Auto-rebuild explanation banner after late Intervals.icu sync */}
+          {state.paceSyncNotice ? (
+            <div className="bg-[rgba(56,189,248,0.14)] border border-[rgba(56,189,248,0.5)] rounded-[12px] px-3 py-[9px] text-[12px] text-[#e0f2fe] mb-3 leading-[1.5] flex items-start justify-between gap-2">
+              <div>
+                <strong className="text-[#38bdf8] mr-1.5">配速已更新</strong>
+                {state.paceSyncNotice}
+              </div>
+              <button
+                type="button"
+                onClick={() => updateState((d) => { d.paceSyncNotice = ''; })}
+                className="text-[11px] font-extrabold text-[#7dd3fc] shrink-0 whitespace-nowrap mt-[1px]"
+              >
+                知道了
+              </button>
+            </div>
+          ) : null}
 
           {/* Settlement Banner */}
           {state.lastSettlementLog ? (

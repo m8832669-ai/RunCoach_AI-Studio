@@ -1,10 +1,13 @@
 import type {
   AppState,
+  IntensityLevel,
   IntensityParams,
+  PaceZones,
   PhaseKey,
   PlanPaceSet,
   RaceType,
   TrainingWeek,
+  WeekTemplateRole,
   WorkoutItem,
   WorkoutStep,
 } from '../types';
@@ -677,6 +680,241 @@ export function getWorkoutHighIntensityMin(
   return 0;
 }
 
+export type EasyPacePresetKey = 'unknown' | 'relaxed' | 'moderate' | 'fast';
+
+export const EASY_PACE_PRESETS: Array<{
+  key: EasyPacePresetKey;
+  label: string;
+  z2: string;
+}> = [
+  { key: 'unknown', label: '尚未填寫（保守估算）', z2: '' },
+  { key: 'relaxed', label: '偏輕鬆（6:45/km 以上）', z2: '7:00' },
+  { key: 'moderate', label: '中等（5:50–6:45/km）', z2: '6:15' },
+  { key: 'fast', label: '偏快（5:50/km 以內）', z2: '5:30' },
+];
+
+export function hasRealPaceData(paces?: Partial<PaceZones> | null): boolean {
+  if (!paces) return false;
+  const hasAny = Boolean((paces.z2 && paces.z2.trim()) || (paces.t && paces.t.trim()));
+  if (!hasAny) return false;
+  const src = String(paces.source || '').trim();
+  if (src === '尚未同步' || src === '初始估算') return false;
+  return true;
+}
+
+export function inferEasyPacePresetKey(paces?: Partial<PaceZones> | null): EasyPacePresetKey {
+  if (!paces || paces.source !== '初始估算') return 'unknown';
+  const match = EASY_PACE_PRESETS.find((p) => p.key !== 'unknown' && p.z2 === paces.z2);
+  return match ? match.key : 'unknown';
+}
+
+export function applyEasyPacePreset(key: EasyPacePresetKey): PaceZones {
+  const preset = EASY_PACE_PRESETS.find((p) => p.key === key) || EASY_PACE_PRESETS[0];
+  if (!preset.z2) {
+    return { z2: '', t: '', v: '', source: '尚未同步' };
+  }
+  return { z2: preset.z2, t: '', v: '', source: '初始估算' };
+}
+
+/**
+ * 長跑隔天恢復跑階梯式上限（依當週目標跑量與訓練階段）：
+ * - 減量／賽前減量：≤ 35 分
+ * - B 級賽事後品質鎖定：≤ 45 分
+ * - 中低週量（< 60 km）：≤ 45 分（Barnett 2006 / Dupuy 2018：純主動恢復，保護肝醣回補）
+ * - 中高週量（60–84 km）：≤ 60 分（對齊 Pfitzinger 55 / Hansons / Daniels）
+ * - 高週量後期（≥ 85 km）：≤ 75 分（對齊 Pfitzinger 70–85 / Kotcha 低強度有氧維持）
+ */
+export function getRecoveryDurCapMin(
+  weekRefKm: number,
+  opts: { isDeload?: boolean; isTaper?: boolean; isPostRaceLock?: boolean } = {}
+): number {
+  if (opts.isDeload || opts.isTaper) return 35;
+  if (opts.isPostRaceLock) return 45;
+  if (weekRefKm >= 85) return 75;
+  if (weekRefKm >= 60) return 60;
+  return 45;
+}
+
+export interface CapacityIssue {
+  code: 'mileage_over_cap' | 'mileage_under_min' | 'long_run_over_cap' | 'long_run_over_share' | 'long_run_under_min';
+  message: string;
+}
+
+export interface CapacityEvalResult {
+  ok: boolean;
+  daysCount: number;
+  minInitKm: number;
+  maxSafeInitKm: number;
+  maxWeeklyKmByTime: number;
+  recoveryCapMin: number;
+  hasRecoverySlot: boolean;
+  lrShareCap: number;
+  hardLrCap: number;
+  maxInitLrByShare: number;
+  maxSafeInitLr: number;
+  effectiveLrCapMin: number;
+  lrKmCap: number;
+  qCapMin: number;
+  lowBaseGap: boolean;
+  hasRealPace: boolean;
+  blockers: CapacityIssue[];
+  suggestedAddDayTemplate: WeekTemplateRole[] | null;
+}
+
+export function suggestAddOneDayTemplate(template: WeekTemplateRole[]): WeekTemplateRole[] | null {
+  if (!Array.isArray(template) || template.length !== 7) return null;
+  const restIndices = template.map((r, i) => (r === 'rest' ? i : -1)).filter((i) => i >= 0);
+  if (!restIndices.length) return null;
+  const hardIndices = template
+    .map((r, i) => (r === 'long' || r === 'quality1' || r === 'quality2' ? i : -1))
+    .filter((i) => i >= 0);
+  const longIdx = template.indexOf('long');
+  // 優先補在離品質／長跑最遠的休息日，並避開長跑隔天（留給真正恢復）
+  const bestRest = [...restIndices].sort((a, b) => {
+    const aAfterLong = longIdx >= 0 && a === (longIdx + 1) % 7 ? 1 : 0;
+    const bAfterLong = longIdx >= 0 && b === (longIdx + 1) % 7 ? 1 : 0;
+    if (aAfterLong !== bAfterLong) return aAfterLong - bAfterLong;
+    const aMinGap = hardIndices.length ? Math.min(...hardIndices.map((h) => getCircularDayGap(a, h))) : 3;
+    const bMinGap = hardIndices.length ? Math.min(...hardIndices.map((h) => getCircularDayGap(b, h))) : 3;
+    return bMinGap - aMinGap;
+  })[0];
+  const next = [...template];
+  next[bestRest] = 'easy';
+  return next;
+}
+
+export function evaluatePlanCapacity(args: {
+  raceType: RaceType;
+  intensity: IntensityLevel;
+  weekTemplate: WeekTemplateRole[];
+  initMileage: number;
+  initLongRun: number;
+  paces: Pick<PlanPaceSet, 'easySec' | 'mpSec' | 'recSec'>;
+  hasRealPace: boolean;
+}): CapacityEvalResult {
+  const { raceType, intensity, weekTemplate, initMileage, initLongRun, paces, hasRealPace } = args;
+  const isHM = raceType === 'HM';
+  const tpl = Array.isArray(weekTemplate) && weekTemplate.length === 7 ? weekTemplate : [];
+  const monSlots = tpl.map((r, i) => (r !== 'rest' ? i : -1)).filter((i) => i >= 0);
+  const daysCount = Math.max(1, monSlots.length);
+  const tplLongSlot = tpl.indexOf('long') >= 0 ? tpl.indexOf('long') : monSlots[monSlots.length - 1] ?? 6;
+  const nextAfterLong = (tplLongSlot + 1) % 7;
+  const hasRecoverySlot = daysCount >= 4 && monSlots.includes(nextAfterLong) && tpl[nextAfterLong] === 'easy';
+
+  const baseIp = getIntensityParams(intensity);
+  const minSafeInitKm = isHM ? (daysCount <= 2 ? 12 : 18) : daysCount <= 2 ? 22 : 28;
+  const minSafeInitLr = isHM ? 8 : 12;
+  const lowBaseGap = initMileage < minSafeInitKm || initLongRun < minSafeInitLr || (!isHM && daysCount <= 2);
+  const ip: IntensityParams = lowBaseGap
+    ? {
+        ...baseIp,
+        slope: Math.min(baseIp.slope, 1.05),
+        lrStep: Math.min(baseIp.lrStep, 1.4),
+        deloadCycle: Math.min(baseIp.deloadCycle, 3),
+      }
+    : baseIp;
+
+  const effectiveLrCapMin = isHM ? ip.longCapMinHM : ip.longCapMinFM;
+  const lrKmCap = isHM ? ip.longKmCapHM : ip.longKmCapFM;
+  const lrShareCap = LR_SHARE_CAPS_BY_DAYS[daysCount] || 0.4;
+  const hardLrCap = +Math.min(lrKmCap, (effectiveLrCapMin * 60) / paces.easySec).toFixed(1);
+  const qRepPaceSec = Math.round(paces.easySec * 0.4 + paces.mpSec * 0.6);
+  const lrRepPaceSec = Math.round(paces.easySec * 0.7 + paces.mpSec * 0.3);
+
+  const computeCapForRecMin = (recCapMin: number): number => {
+    let otherMax = 0;
+    if (monSlots.length) {
+      monSlots.forEach((s) => {
+        const r = tpl[s];
+        if (r === 'long') return;
+        if (r === 'quality1' || r === 'quality2') {
+          otherMax += (ip.qCapMin * 0.85 * 60) / qRepPaceSec;
+        } else if (hasRecoverySlot && s === nextAfterLong) {
+          otherMax += (recCapMin * 60) / paces.recSec;
+        } else {
+          otherMax += (ip.easyMaxMin * 60) / paces.easySec;
+        }
+      });
+    } else {
+      otherMax = Math.max(0, daysCount - 1) * ((ip.easyMaxMin * 60) / paces.easySec);
+    }
+    const lrShareMax = otherMax * (lrShareCap / Math.max(0.1, 1 - lrShareCap));
+    const lrTimeMax = (effectiveLrCapMin * 60) / lrRepPaceSec;
+    const maxLr = Math.min(lrKmCap, lrTimeMax, lrShareMax);
+    return +(otherMax + maxLr).toFixed(1);
+  };
+
+  const km45 = computeCapForRecMin(45);
+  const km60 = computeCapForRecMin(60);
+  const km75 = computeCapForRecMin(75);
+  let recoveryCapMin = 45;
+  let maxWeeklyKmByTime = km45;
+  if (km75 >= 85) {
+    recoveryCapMin = 75;
+    maxWeeklyKmByTime = km75;
+  } else if (km60 >= 60) {
+    recoveryCapMin = 60;
+    maxWeeklyKmByTime = km60;
+  }
+
+  const minInitKm = daysCount * 4;
+  const maxSafeInitKm = Math.max(minInitKm, Math.round(maxWeeklyKmByTime));
+  const maxInitLrByShare = Math.max(8, Math.floor(initMileage * (lrShareCap + 0.05) + 0.001));
+  const maxSafeInitLr = Math.max(6, Math.min(Math.floor(hardLrCap), maxInitLrByShare));
+
+  const blockers: CapacityIssue[] = [];
+  if (initMileage < minInitKm) {
+    blockers.push({
+      code: 'mileage_under_min',
+      message: `每週 ${daysCount} 天至少建議 ${minInitKm} km/週起跳（目前填 ${initMileage} km）。`,
+    });
+  }
+  if (initMileage > maxSafeInitKm) {
+    blockers.push({
+      code: 'mileage_over_cap',
+      message: `以每週 ${daysCount} 天與目前配速／強度（長跑 ≤${effectiveLrCapMin} 分、恢復跑 ≤${recoveryCapMin} 分），安全週量上限約 ${maxSafeInitKm} km，高於你的設定 ${initMileage} km。`,
+    });
+  }
+  if (initLongRun < 6) {
+    blockers.push({
+      code: 'long_run_under_min',
+      message: `目前最長單次跑量至少需 6 km（目前填 ${initLongRun} km）。`,
+    });
+  }
+  if (initLongRun > Math.ceil(hardLrCap)) {
+    blockers.push({
+      code: 'long_run_over_cap',
+      message: `依目前配速與${isHM ? '半馬' : '全馬'}單次時間上限（≤${effectiveLrCapMin} 分／${lrKmCap} km），最長單次上限約 ${Math.floor(hardLrCap)} km（目前填 ${initLongRun} km）。`,
+    });
+  } else if (initMileage >= minInitKm && initLongRun > maxInitLrByShare) {
+    blockers.push({
+      code: 'long_run_over_share',
+      message: `每週 ${daysCount} 天時，最長單次建議不超過起始週量的 ${Math.round((lrShareCap + 0.05) * 100)}%（目前週量 ${initMileage} km 下建議 ≤ ${maxInitLrByShare} km）。`,
+    });
+  }
+
+  return {
+    ok: blockers.length === 0,
+    daysCount,
+    minInitKm,
+    maxSafeInitKm,
+    maxWeeklyKmByTime,
+    recoveryCapMin,
+    hasRecoverySlot,
+    lrShareCap,
+    hardLrCap,
+    maxInitLrByShare,
+    maxSafeInitLr,
+    effectiveLrCapMin,
+    lrKmCap,
+    qCapMin: ip.qCapMin,
+    lowBaseGap,
+    hasRealPace,
+    blockers,
+    suggestedAddDayTemplate: suggestAddOneDayTemplate(tpl),
+  };
+}
+
 export function getBRaceLockDays(bRaceDist: string | number | undefined): number {
   const d = Number(bRaceDist) || 21.1;
   if (d <= 10.5) return 4;
@@ -1023,17 +1261,27 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
 
   if (role === 'recovery' || role === 'post_race_easy') {
     const isPostLock = role === 'post_race_easy';
-    const durCap = isDeload || isTaper ? 35 : 45;
+    const durCap = getRecoveryDurCapMin(weekRefKm, { isDeload, isTaper, isPostRaceLock: isPostLock });
     const pSec = isPostLock ? paces.easySec : paces.recSec;
     const dur = Math.min(durCap, Math.max(25, minFromKm(targetKm, pSec)));
     const km = kmFromMin(dur, pSec);
+    const title = isPostLock
+      ? '賽後恢復輕鬆跑 (Z2)'
+      : durCap >= 60
+        ? '恢復兼低強度有氧跑 (Z1–Z2)'
+        : '恢復跑 (Z1–Z2)';
+    const lead = isPostLock
+      ? 'B 級賽事後品質鎖定保護：純 Zone 2 輕鬆慢跑（不加 Strides），徹底清除賽事肌損。'
+      : durCap >= 60
+        ? `高週量恢復上限放寬至 ${durCap} 分鐘：全程嚴守 Z1–低 Z2（不追配速），兼顧血液循環與有氧堆量。`
+        : '極輕鬆恢復慢跑（上限 45 分，不含暖收），促進下肢循環與肝醣回補。';
     return {
       id,
       uid,
       date,
       day: dayLabel,
       role,
-      title: isPostLock ? '賽後恢復輕鬆跑 (Z2)' : '恢復跑 (Z1–Z2)',
+      title,
       type: 'easy',
       durationMin: dur,
       distKm: km,
@@ -1043,9 +1291,7 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       elevM: 8,
       priority: false,
       completed: false,
-      lead: isPostLock
-        ? 'B 級賽事後品質鎖定保護：純 Zone 2 輕鬆慢跑（不加 Strides），徹底清除賽事肌損。'
-        : '極輕鬆恢復慢跑（不含暖收），促進下肢循環與乳酸代謝。',
+      lead,
       steps: [{ kind: 'main', duration: `${dur} 分鐘`, paceSec: pSec, note: '全程可輕鬆對話，不追配速' }],
     };
   }
@@ -1812,25 +2058,18 @@ export function buildTrainingPlan(
   const effectiveLrCapMin = isHM ? ip.longCapMinHM : ip.longCapMinFM;
   const lrKmCap = isHM ? ip.longKmCapHM : ip.longKmCapFM;
   st.longCapMin = effectiveLrCapMin;
-  const lrShareCap = LR_SHARE_CAPS_BY_DAYS[daysCount] || 0.4;
-  const hardLrCap = +Math.min(lrKmCap, (effectiveLrCapMin * 60) / paces.easySec).toFixed(1);
-
-  const qRepPaceSec = Math.round(paces.easySec * 0.4 + paces.mpSec * 0.6);
-  const lrRepPaceSec = Math.round(paces.easySec * 0.7 + paces.mpSec * 0.3);
-  let otherDaysMaxKm = 0;
-  monSlots.forEach((s) => {
-    const r = tpl[s];
-    if (r === 'long') return;
-    if (r === 'quality1' || r === 'quality2') {
-      // 真實品質課平均 km：受主課占比與 WU(≤22m)/CD(≤18m) 約束，約為 qCapMin 理論滿載的 0.85
-      otherDaysMaxKm += (ip.qCapMin * 0.85 * 60) / qRepPaceSec;
-    }
-    else otherDaysMaxKm += (ip.easyMaxMin * 60) / paces.easySec;
+  const capEval = evaluatePlanCapacity({
+    raceType,
+    intensity: st.intensity,
+    weekTemplate: tpl,
+    initMileage: initKm,
+    initLongRun: initLr,
+    paces,
+    hasRealPace: hasRealPaceData(st.paces),
   });
-  const lrShareMaxKm = otherDaysMaxKm * (lrShareCap / Math.max(0.1, 1 - lrShareCap));
-  const lrTimeMaxKm = (effectiveLrCapMin * 60) / lrRepPaceSec;
-  const maxLrByTriple = Math.min(lrKmCap, lrTimeMaxKm, lrShareMaxKm);
-  const maxWeeklyKmByTime = +(otherDaysMaxKm + maxLrByTriple).toFixed(1);
+  const lrShareCap = capEval.lrShareCap;
+  const hardLrCap = capEval.hardLrCap;
+  const maxWeeklyKmByTime = capEval.maxWeeklyKmByTime;
   const peakCap = Math.max(daysCount * 5, Math.round(maxWeeklyKmByTime));
 
   const d30Ago = addDays(todayIso, -30);
@@ -2252,15 +2491,18 @@ export function buildTrainingPlan(
 
     if (recSlot !== null) {
       const recDate = addDays(weekStart, recSlot);
+      const isPostLock = isDateInBRaceLock(recDate);
+      const recCapMin = getRecoveryDurCapMin(weekTargetKm, { isDeload, isTaper, isPostRaceLock: isPostLock });
+      const recTargetKm = isDeload || isTaper ? 4.5 : Math.max(5.5, +(((recCapMin * 0.85) * 60) / paces.recSec).toFixed(1));
       builtBySlot[recSlot] = buildWorkoutItem({
         id: `w${w}_rec`,
         date: recDate,
         dayLabel: WEEK_DAYS_MON[recSlot],
-        role: isDateInBRaceLock(recDate) ? 'post_race_easy' : 'recovery',
+        role: isPostLock ? 'post_race_easy' : 'recovery',
         phase,
         tier,
         paces,
-        targetKm: isDeload || isTaper ? 4.5 : 5.5,
+        targetKm: recTargetKm,
         extIdx: 0,
         scaleFactor: 1.0,
         st,
@@ -2474,6 +2716,25 @@ export function buildTrainingPlan(
             eWo.distKm = calcStepsExactKm(eWo.steps, paces.easySec);
             eWo.durationMin = calcStepsExactMin(eWo.steps, paces.easySec);
             usedKm += Math.max(0, +(eWo.distKm - prevKm).toFixed(1));
+            deficit = +(weekTargetKm - usedKm).toFixed(1);
+          }
+        }
+      }
+      if (deficit > 1.2 && recSlot !== null && builtBySlot[recSlot] && builtBySlot[recSlot].role === 'recovery') {
+        const recWo = builtBySlot[recSlot];
+        const recCapMin = getRecoveryDurCapMin(weekTargetKm, { isDeload, isTaper });
+        const mainStep = recWo.steps?.find((x) => x.kind === 'main' && x.duration);
+        const mMin = mainStep?.duration ? /(\d+(?:\.\d+)?)\s*分鐘/.exec(mainStep.duration) : null;
+        if (mainStep && mainStep.duration && mMin && Number(mMin[1]) < recCapMin) {
+          const roomMin = recCapMin - Number(mMin[1]);
+          const needMin = Math.round((deficit * paces.recSec) / 60);
+          const addMin = Math.min(roomMin, Math.max(0, needMin));
+          if (addMin >= 3) {
+            mainStep.duration = mainStep.duration.replace(/(\d+(?:\.\d+)?)\s*分鐘/, `${Number(mMin[1]) + addMin} 分鐘`);
+            const prevKm = recWo.distKm;
+            recWo.distKm = calcStepsExactKm(recWo.steps, paces.recSec);
+            recWo.durationMin = calcStepsExactMin(recWo.steps, paces.recSec);
+            usedKm += Math.max(0, +(recWo.distKm - prevKm).toFixed(1));
             deficit = +(weekTargetKm - usedKm).toFixed(1);
           }
         }
@@ -2816,26 +3077,18 @@ export function refreshPlanMetadata(st: AppState, todayIso?: string): AppState {
       }
     : baseIp;
 
-  const effectiveLrCapMin = isHM ? ip.longCapMinHM : ip.longCapMinFM;
-  const lrKmCap = isHM ? ip.longKmCapHM : ip.longKmCapFM;
-  const lrShareCap = LR_SHARE_CAPS_BY_DAYS[daysCount] || 0.4;
-  const qRepPaceSec = Math.round(paces.easySec * 0.4 + paces.mpSec * 0.6);
-  const lrRepPaceSec = Math.round(paces.easySec * 0.7 + paces.mpSec * 0.3);
-  let otherDaysMaxKm = 0;
-  if (monSlots.length) {
-    monSlots.forEach((s) => {
-      const r = tpl[s];
-      if (r === 'long') return;
-      if (r === 'quality1' || r === 'quality2') otherDaysMaxKm += (ip.qCapMin * 60) / qRepPaceSec;
-      else otherDaysMaxKm += (ip.easyMaxMin * 60) / paces.easySec;
-    });
-  } else {
-    otherDaysMaxKm = Math.max(0, daysCount - 1) * ((ip.easyMaxMin * 60) / paces.easySec);
-  }
-  const lrShareMaxKm = otherDaysMaxKm * (lrShareCap / Math.max(0.1, 1 - lrShareCap));
-  const lrTimeMaxKm = (effectiveLrCapMin * 60) / lrRepPaceSec;
-  const maxLrByTriple = Math.min(lrKmCap, lrTimeMaxKm, lrShareMaxKm);
-  const maxWeeklyKmByTime = +(otherDaysMaxKm + maxLrByTriple).toFixed(1);
+  const capEval = evaluatePlanCapacity({
+    raceType,
+    intensity: st.intensity,
+    weekTemplate: tpl.length === 7 ? tpl : [],
+    initMileage: initKm,
+    initLongRun: initLr,
+    paces,
+    hasRealPace: hasRealPaceData(st.paces),
+  });
+  const effectiveLrCapMin = capEval.effectiveLrCapMin;
+  const lrKmCap = capEval.lrKmCap;
+  const maxWeeklyKmByTime = capEval.maxWeeklyKmByTime;
 
   const weeks = st.weeks;
   const firstWk = weeks[0];
