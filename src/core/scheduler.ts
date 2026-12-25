@@ -679,38 +679,121 @@ export function enforceWeekly8020Guardrail(workouts: WorkoutItem[], paces: PlanP
   let cur = calcZ3Pct();
   if (cur.pct <= 0.248) return;
 
-  const qList = workouts.filter((x) => x.type === 'quality').sort((a, b) => (a.priorityLabel === '次品質' ? -1 : 1));
-  for (const qWo of qList) {
-    if (cur.pct <= 0.245) break;
-    const excessMin = Math.ceil(cur.qMin - cur.totMin * 0.24);
-    if (excessMin <= 0) break;
-    const oldQ = getWorkoutQualityWorkMin(qWo);
-    const targetQ = Math.max(12, oldQ - excessMin);
-    if (targetQ >= oldQ) continue;
+  const trimQualityWorkInWo = (wo: WorkoutItem, targetQ: number, minBlockMin: number): boolean => {
+    const oldQ = getWorkoutQualityWorkMin(wo);
+    if (targetQ >= oldQ || !Array.isArray(wo.steps)) return false;
     const ratio = targetQ / Math.max(1, oldQ);
-
     let adjusted = false;
-    (qWo.steps || []).forEach((st) => {
-      if (st.repeat && st.repeat >= 3) {
-        const nextR = Math.max(2, Math.floor(st.repeat * ratio));
-        if (nextR < st.repeat) {
-          st.repeat = nextR;
-          adjusted = true;
+    let newQ = 0;
+
+    wo.steps.forEach((st) => {
+      if (st.kind === 'interval' && st.repeat && st.repeat >= 2) {
+        const minM = /(\d+(?:\.\d+)?)\s*分鐘/.exec(st.workDur || '');
+        const repMin = minM ? Number(minM[1]) : 0;
+        let nextR = st.repeat;
+        if (st.repeat >= 3) {
+          nextR = Math.max(2, Math.floor(st.repeat * ratio));
+          if (nextR < st.repeat) {
+            st.repeat = nextR;
+            adjusted = true;
+          }
         }
-      } else if (st.kind === 'main' && st.duration && /分鐘/.test(st.duration)) {
-        const m = /(\d+)\s*分鐘/.exec(st.duration);
-        if (m) {
-          st.duration = `${Math.max(12, Math.round(Number(m[1]) * ratio))} 分鐘`;
-          adjusted = true;
+        if (repMin > 0) {
+          const curTotal = nextR * repMin;
+          const desiredRepMin = Math.max(minBlockMin, Math.floor((curTotal * ratio) / nextR));
+          if (desiredRepMin < repMin) {
+            st.workDur = (st.workDur || '').replace(/(\d+(?:\.\d+)?)\s*分鐘/, `${desiredRepMin} 分鐘`);
+            adjusted = true;
+            newQ += nextR * desiredRepMin;
+          } else {
+            newQ += curTotal;
+          }
+        }
+      } else if (st.kind === 'main' && st.duration) {
+        const minM = /(\d+(?:\.\d+)?)\s*分鐘/.exec(st.duration);
+        const kmM = /([\d.]+)\s*km/i.exec(st.duration);
+        if (minM) {
+          const origMin = Number(minM[1]);
+          const nextMin = Math.max(minBlockMin, Math.floor(origMin * ratio));
+          if (nextMin < origMin) {
+            st.duration = st.duration.replace(/(\d+(?:\.\d+)?)\s*分鐘/, `${nextMin} 分鐘`);
+            adjusted = true;
+            newQ += nextMin;
+          } else {
+            newQ += origMin;
+          }
+        } else if (kmM) {
+          const origKm = Number(kmM[1]);
+          const pSec = st.paceSec || wo.paceSec || paces.mpSec;
+          const minKm = Math.max(1.5, +((minBlockMin * 60) / pSec).toFixed(1));
+          const nextKm = Math.max(minKm, +(origKm * ratio).toFixed(1));
+          if (nextKm < origKm) {
+            st.duration = st.duration.replace(/[\d.]+\s*km/i, `${nextKm} km`);
+            adjusted = true;
+            newQ += Math.round((nextKm * pSec) / 60);
+          } else {
+            newQ += Math.round((origKm * pSec) / 60);
+          }
         }
       }
     });
+
     if (adjusted) {
-      qWo.qualityWorkMin = targetQ;
-      qWo.distKm = calcStepsExactKm(qWo.steps, qWo.paceSec || paces.mpSec);
-      qWo.durationMin = calcStepsExactMin(qWo.steps, qWo.paceSec || paces.mpSec);
+      wo.qualityWorkMin = Math.max(0, newQ > 0 ? newQ : targetQ);
+      wo.distKm = calcStepsExactKm(wo.steps, wo.paceSec || paces.mpSec);
+      wo.durationMin = calcStepsExactMin(wo.steps, wo.paceSec || paces.mpSec);
     }
+    return adjusted;
+  };
+
+  // Iterative pass: trim secondary/primary quality workouts first, then long-run quality blocks if still over 24.8%
+  for (let iter = 0; iter < 6; iter++) {
     cur = calcZ3Pct();
+    if (cur.pct <= 0.248) break;
+    let changedAny = false;
+
+    const qList = workouts
+      .filter((x) => x.type === 'quality' && getWorkoutQualityWorkMin(x) > 0)
+      .sort((a, b) => (a.priorityLabel === '次品質' ? -1 : 1));
+    for (const qWo of qList) {
+      cur = calcZ3Pct();
+      if (cur.pct <= 0.245) break;
+      const oldQ = getWorkoutQualityWorkMin(qWo);
+      // Account for numerator & denominator both shrinking when trimming qWo: solve (q - d)/(t - d) <= 0.24
+      const exactCut = Math.ceil((cur.qMin - 0.24 * cur.totMin) / 0.76);
+      if (exactCut <= 0) break;
+      const targetQ = Math.max(8, oldQ - exactCut);
+      if (trimQualityWorkInWo(qWo, targetQ, 4)) changedAny = true;
+    }
+
+    cur = calcZ3Pct();
+    if (cur.pct > 0.248) {
+      const lrList = workouts.filter((x) => x.type === 'long' && getWorkoutQualityWorkMin(x) > 0);
+      for (const lrWo of lrList) {
+        cur = calcZ3Pct();
+        if (cur.pct <= 0.245) break;
+        const oldQ = getWorkoutQualityWorkMin(lrWo);
+        const exactCut = Math.ceil((cur.qMin - 0.24 * cur.totMin) / 0.76);
+        if (exactCut <= 0) break;
+        const targetQ = Math.max(8, oldQ - exactCut);
+        const trimmed = trimQualityWorkInWo(lrWo, targetQ, 4);
+        if (trimmed) {
+          changedAny = true;
+        } else if (workouts.length <= 2 && lrWo.steps) {
+          // On 2-day plans where trimming still cannot fit 80/20, convert the long-run fast block to aerobic easy pace
+          const easyDurKm = lrWo.distKm;
+          lrWo.title = '核心長跑：純有氧穩態';
+          lrWo.paceSec = paces.easySec;
+          lrWo.qualityWorkMin = 0;
+          lrWo.steps = [{ kind: 'main', duration: `${easyDurKm.toFixed(1)} km`, paceSec: paces.easySec, note: '穩定心率不漂移（維持 80/20 強度紀律）' }];
+          lrWo.distKm = calcStepsExactKm(lrWo.steps, paces.easySec);
+          lrWo.durationMin = calcStepsExactMin(lrWo.steps, paces.easySec);
+          changedAny = true;
+        }
+      }
+    }
+
+    if (!changedAny) break;
   }
 }
 
@@ -990,7 +1073,7 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       mainP = paces.subTSec;
       const capMin = Math.min(pSpec.lrSubtCap || 40, Math.round(estTotalMin * 0.28));
       qualMin = Math.max(15, capMin);
-      const sKm = Math.min(usableKm * 0.36, +((qualMin * 60) / paces.subTSec).toFixed(1));
+      const sKm = +Math.min(usableKm * 0.36, (qualMin * 60) / paces.subTSec).toFixed(1);
       const eKm = Math.max(3.0, +(usableKm - sKm).toFixed(1));
       steps = [
         { kind: 'warmup', label: `${eKm} km 有氧打底（兼暖身）`, paceSec: paces.easySec },
@@ -1029,7 +1112,7 @@ export function buildWorkoutItem(args: BuildWorkoutArgs): WorkoutItem {
       const finalMpMin = Math.max(15, Math.min(maxMpMinByTime, pSpec.lrMpTimeCap || 50, maxMpMinByKm));
       qualMin = finalMpMin;
       title = role === 'lr_specific_mp_light' ? '核心長跑：末段少量馬配' : '核心長跑：混合馬配';
-      const mKm = Math.min(usableKm * 0.37, +((finalMpMin * 60) / paces.mpSec).toFixed(1));
+      const mKm = +Math.min(usableKm * 0.37, (finalMpMin * 60) / paces.mpSec).toFixed(1);
       const eKm = Math.max(3.5, +(usableKm - mKm).toFixed(1));
       steps = [
         { kind: 'warmup', label: `${eKm} km 有氧巡航（兼暖身）`, paceSec: paces.easySec },

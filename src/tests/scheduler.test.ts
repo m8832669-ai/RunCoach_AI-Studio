@@ -144,3 +144,55 @@ test('refreshPlanMetadata repairs legacy/cloud-restored plans without touching w
   assert.match(st.planCapacityWarning, /(週量上限提醒|時間預算提醒)/);
 });
 
+test('2-day and 3-day intense plans stay within 80/20 guardrail and format step km cleanly', () => {
+  for (const days of [
+    ['週二', '週六'],
+    ['週二', '週四', '週六'],
+  ]) {
+    const st = makeBaseState('FM', 6, days, 'intense');
+    const weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' });
+    for (const w of weeks) {
+      if (w.phaseKey === 'race' || w.hasBRace) continue;
+      const totMin = w.workouts.reduce((s, x) => s + x.durationMin, 0) || 1;
+      const qMin = w.workouts.reduce((s, x) => s + getWorkoutQualityWorkMin(x), 0);
+      assert.ok(
+        qMin / totMin <= 0.255,
+        `Z3+ leak (${((qMin / totMin) * 100).toFixed(1)}%) on ${days.length}d W${w.weekNum}`
+      );
+      for (const wo of w.workouts) {
+        for (const step of wo.steps || []) {
+          if (step.duration) {
+            assert.equal(
+              /\d\.\d{3,}\s*km/i.test(step.duration),
+              false,
+              `unrounded float km in step duration: ${step.duration}`
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test('rebuildFutureKeepingCompleted handles extending plan and moving B-race without duplicate dates or UIDs', () => {
+  const st = makeBaseState('FM', 10, ['週二', '週四', '週六', '週日']);
+  st.bRace = 'Tuneup';
+  st.bRaceDate = '2027-01-31';
+  st.bRaceDist = '21.1';
+  st.weeks = buildTrainingPlan(st, { isFreshCreate: false, todayIso: '2026-12-21' });
+  st.weeks[0].workouts[0].completed = true;
+  st.weeks[0].workouts[0].title = 'KEEP_DONE';
+
+  st.raceDate = '2027-05-02';
+  st.bRaceDate = '2027-03-14';
+  rebuildFutureKeepingCompleted(st, { todayIso: '2026-12-22' });
+
+  const allWos = st.weeks.flatMap((w) => w.workouts);
+  assert.equal(allWos.length, new Set(allWos.map((x) => x.date)).size);
+  assert.equal(allWos.some((x) => x.date === '2027-01-31' && x.type === 'b-race'), false);
+  assert.equal(allWos.some((x) => x.date === '2027-03-14' && x.type === 'b-race'), true);
+  assert.equal(allWos.some((x) => x.date === '2027-05-02' && x.type === 'race'), true);
+  assert.equal(st.weeks[0].workouts.some((x) => x.title === 'KEEP_DONE'), true);
+});
+
+

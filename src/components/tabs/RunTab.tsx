@@ -6,74 +6,10 @@ import {
   fmtDur,
   fmtSleep,
   fmtWeekDateRange,
-  getNextSunday1800Countdown,
   todayStr,
 } from '../../core/dates';
 import { determineTier, getDerivedMarathonPaceAndDur, getTodayFreshSleep } from '../../core/runnerProfile';
 import { ProgressRing, SparklineSVG, WorkoutBadge } from '../shared/Primitives';
-
-function FlipUnit({ value, label }: { value: number; label: string }) {
-  const digits = String(Math.max(0, Math.min(99, value))).padStart(2, '0').split('');
-  return (
-    <div className="flex flex-col items-center gap-[5px]">
-      <div className="flex gap-[3px]">
-        {digits.map((d, i) => (
-          <div
-            key={i}
-            className="relative w-[30px] h-[42px] rounded-[7px] bg-[#222933] border border-white/10 flex items-center justify-center text-[22px] font-extrabold text-[#f3f6fb] tabular-nums shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_2px_6px_rgba(0,0,0,0.35)] overflow-hidden before:content-[''] before:absolute before:inset-x-0 before:top-1/2 before:h-[1px] before:bg-black/45"
-          >
-            <span className="relative z-[1] leading-none">{d}</span>
-          </div>
-        ))}
-      </div>
-      <span className="text-[11px] font-semibold text-[#8b96a8] tracking-[0.2px]">{label}</span>
-    </div>
-  );
-}
-
-function NextWeekLockCard({ onPreview }: { onPreview: () => void }) {
-  const [cd, setCd] = useState(() => getNextSunday1800Countdown());
-
-  useEffect(() => {
-    setCd(getNextSunday1800Countdown());
-    const id = window.setInterval(() => {
-      setCd(getNextSunday1800Countdown());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  return (
-    <div
-      data-testid="next-week-lock-card"
-      className="bg-[linear-gradient(180deg,#151e24_0%,#11161e_100%)] border border-white/10 rounded-[22px] px-[18px] py-[28px] text-center mt-1.5"
-    >
-      <h3 className="text-[22px] font-black tracking-[0.3px] text-[#f3f6fb] mb-2">
-        下週課表準備中
-      </h3>
-      <p className="text-[13px] text-[#8b96a8] leading-[1.55] max-w-[280px] mx-auto mb-5">
-        每週日 18:00 依本週完成度與狀態更新目標完賽時間，並釋出下一週課表。
-      </p>
-
-      <div
-        aria-label={`距離釋出剩餘 ${cd.days} 天 ${cd.hours} 時 ${cd.minutes} 分 ${cd.seconds} 秒`}
-        className="flex items-start justify-center gap-[12px] mb-6"
-      >
-        <FlipUnit value={cd.days} label="天" />
-        <FlipUnit value={cd.hours} label="時" />
-        <FlipUnit value={cd.minutes} label="分" />
-        <FlipUnit value={cd.seconds} label="秒" />
-      </div>
-
-      <button
-        type="button"
-        onClick={onPreview}
-        className="w-full max-w-[280px] px-6 py-[13px] rounded-full bg-[#f43f5e] hover:bg-[#fb7185] text-white text-[15px] font-bold active:scale-[0.97] transition"
-      >
-        預覽未來週次
-      </button>
-    </div>
-  );
-}
 
 export function RunTab() {
   const {
@@ -104,8 +40,6 @@ export function RunTab() {
   const curWk = hasPlan ? state.weeks[selIdx] : null;
   const isPastWeek = hasPlan && selIdx < state.currentWeekIdx;
   const isCurrentWeek = hasPlan && selIdx === state.currentWeekIdx;
-  // Match Kotcha screenshot & original index_bb3c773e.html: lock next week and all future weeks behind countdown card
-  const isFutureLocked = hasPlan && selIdx > (state.currentWeekIdx || 0);
 
   const daysToRace = state.raceDate ? daysUntil(state.raceDate, todayStr()) : null;
   const ctlSeries = (state.wellnessSeries || [])
@@ -130,16 +64,16 @@ export function RunTab() {
     }
   }, [selIdx, hasPlan]);
 
-  // Auto-advance hero carousel every 4.5s on active/past weeks (pauses on future week lock or reduced motion)
+  // Auto-advance hero carousel every 4.5s (pauses on future weeks or reduced motion)
   useEffect(() => {
-    if (typeof window === 'undefined' || isFutureLocked) return;
+    if (typeof window === 'undefined' || selIdx > (state.currentWeekIdx || 0)) return;
     const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     if (mq?.matches) return;
     const t = window.setInterval(() => {
       setHeroSlide((prev) => ((prev + 1) % 3) as 0 | 1 | 2);
     }, 4500);
     return () => window.clearInterval(t);
-  }, [isFutureLocked]);
+  }, [selIdx, state.currentWeekIdx]);
 
   const pickWeek = useCallback(
     (idx: number) => {
@@ -550,105 +484,97 @@ export function RunTab() {
               </div>
 
               {/* Mixed Freeze Banner */}
-              {curWk.hasMixedFreeze && !isFutureLocked ? (
+              {curWk.hasMixedFreeze ? (
                 <div className="bg-[rgba(56,189,248,0.10)] border border-[rgba(56,189,248,0.32)] rounded-[12px] px-3 py-2 text-[11.5px] text-[#7dd3fc] -mt-1 mb-3 leading-[1.45]">
                   本週部分課表已凍結（已完成／實跑紀錄不會覆寫），其餘未來課表已依最新設定重算。
                 </div>
               ) : null}
 
-              {/* Future Week Lock Card or Workout List */}
-              {isFutureLocked ? (
-                <NextWeekLockCard onPreview={() => setOpenModal('preview')} />
-              ) : (
-                <div className="space-y-3">
-                  {curWk.workouts.map((wo, woIdx) => {
-                    const isDone = Boolean(wo.completed || wo.realActivity);
-                    const isFeatured = Boolean(wo.featured && !isDone);
-                    const cardCls = isFeatured
-                      ? 'border-[1.5px] border-[rgba(34,197,94,0.55)] bg-[linear-gradient(135deg,rgba(16,185,129,0.22)_0%,rgba(17,22,30,0.96)_72%)]'
-                      : wo.type === 'race'
-                        ? 'border-[1.5px] border-[rgba(234,179,8,0.65)] bg-[linear-gradient(135deg,rgba(234,179,8,0.16)_0%,rgba(17,22,30,0.96)_70%)]'
-                        : wo.type === 'b-race'
-                          ? 'border-[1.5px] border-[rgba(56,189,248,0.65)] bg-[linear-gradient(135deg,rgba(56,189,248,0.14)_0%,rgba(17,22,30,0.96)_70%)]'
-                          : isDone
-                            ? 'border border-white/8 bg-[linear-gradient(135deg,rgba(30,41,59,0.55)_0%,rgba(17,22,30,0.96)_75%)]'
-                            : 'border border-white/8 bg-[#11161e]';
+              {/* Workout List (directly accessible for every week) */}
+              <div className="space-y-3">
+                {curWk.workouts.map((wo, woIdx) => {
+                  const isDone = Boolean(wo.completed || wo.realActivity);
+                  const isFeatured = Boolean(wo.featured && !isDone);
+                  const cardCls = isFeatured
+                    ? 'border-[1.5px] border-[rgba(34,197,94,0.55)] bg-[linear-gradient(135deg,rgba(16,185,129,0.22)_0%,rgba(17,22,30,0.96)_72%)]'
+                    : wo.type === 'race'
+                      ? 'border-[1.5px] border-[rgba(234,179,8,0.65)] bg-[linear-gradient(135deg,rgba(234,179,8,0.16)_0%,rgba(17,22,30,0.96)_70%)]'
+                      : wo.type === 'b-race'
+                        ? 'border-[1.5px] border-[rgba(56,189,248,0.65)] bg-[linear-gradient(135deg,rgba(56,189,248,0.14)_0%,rgba(17,22,30,0.96)_70%)]'
+                        : isDone
+                          ? 'border border-white/8 bg-[linear-gradient(135deg,rgba(30,41,59,0.55)_0%,rgba(17,22,30,0.96)_75%)]'
+                          : 'border border-white/8 bg-[#11161e]';
 
-                    return (
-                      <button
-                        key={`${wo.id}_${wo.date}`}
-                        type="button"
-                        onClick={() => openWorkout(selIdx, woIdx)}
-                        className={`relative block text-left w-full rounded-[20px] p-4 overflow-hidden active:scale-[0.985] transition ${cardCls}`}
-                      >
-                        <div className="mb-3">
-                          <WorkoutBadge type={wo.type} completed={isDone} raceType={state.raceType} />
-                        </div>
+                  return (
+                    <button
+                      key={`${wo.id}_${wo.date}`}
+                      type="button"
+                      onClick={() => openWorkout(selIdx, woIdx)}
+                      className={`relative block text-left w-full rounded-[20px] p-4 overflow-hidden active:scale-[0.985] transition ${cardCls}`}
+                    >
+                      <div className="mb-3">
+                        <WorkoutBadge type={wo.type} completed={isDone} raceType={state.raceType} />
+                      </div>
 
-                        <div className="flex items-center gap-[7px] text-[11px] font-bold tabular-nums">
-                          <span className="text-[#8b96a8]">
-                            {wo.date.slice(5)} · {wo.day}
+                      <div className="flex items-center gap-[7px] text-[11px] font-bold tabular-nums">
+                        <span className="text-[#8b96a8]">
+                          {wo.date.slice(5)} · {wo.day}
+                        </span>
+                        {wo.priorityLabel ? (
+                          <span className={wo.type === 'b-race' ? 'text-[#38bdf8]' : wo.type === 'race' ? 'text-[#eab308]' : 'text-[#22c55e]'}>
+                            {wo.priorityLabel}
                           </span>
-                          {wo.priorityLabel ? (
-                            <span className={wo.type === 'b-race' ? 'text-[#38bdf8]' : wo.type === 'race' ? 'text-[#eab308]' : 'text-[#22c55e]'}>
-                              {wo.priorityLabel}
-                            </span>
-                          ) : null}
-                        </div>
-
-                        <div className="mt-[5px] mb-3">
-                          <span
-                            className={`text-[19px] font-extrabold leading-[1.25] inline-block ${
-                              isFeatured ? 'bg-white/95 text-[#07090d] px-2 py-[2px] rounded-[6px]' : 'text-[#f3f6fb]'
-                            }`}
-                          >
-                            {wo.title}
-                          </span>
-                        </div>
-
-                        <div className="flex gap-[18px] tabular-nums">
-                          <div>
-                            <small className="block text-[11px] text-[#8b96a8]">時長</small>
-                            <strong className="text-[15px] font-bold text-[#f3f6fb]">{fmtDur(wo.durationMin)}</strong>
-                          </div>
-                          <div className="border-l border-white/16 pl-[10px]">
-                            <small className="block text-[11px] text-[#8b96a8]">距離</small>
-                            <strong className="text-[15px] font-bold text-[#f3f6fb]">{wo.distKm} km</strong>
-                          </div>
-                          <div className="border-l border-white/16 pl-[10px]">
-                            <small className="block text-[11px] text-[#8b96a8]">目標配速</small>
-                            <strong className="text-[15px] font-bold text-[#f3f6fb]">{wo.pace || '--'}/km</strong>
-                          </div>
-                        </div>
-
-                        {wo.realActivity ? (
-                          <div className="inline-flex items-center gap-1 mt-[10px] px-[10px] py-1 rounded-full bg-[rgba(34,197,94,0.14)] text-[#86efac] text-[11px] font-bold tabular-nums">
-                            ✓ 已連結實跑 {wo.realActivity.distKm} km
-                          </div>
-                        ) : wo.completed ? (
-                          <div className="inline-flex items-center gap-1 mt-[10px] px-[10px] py-1 rounded-full bg-[rgba(245,158,11,0.16)] text-[#fcd34d] text-[11px] font-bold">
-                            手動完成（待連結活動）
-                          </div>
                         ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                      </div>
+
+                      <div className="mt-[5px] mb-3">
+                        <span
+                          className={`text-[19px] font-extrabold leading-[1.25] inline-block ${
+                            isFeatured ? 'bg-white/95 text-[#07090d] px-2 py-[2px] rounded-[6px]' : 'text-[#f3f6fb]'
+                          }`}
+                        >
+                          {wo.title}
+                        </span>
+                      </div>
+
+                      <div className="flex gap-[18px] tabular-nums">
+                        <div>
+                          <small className="block text-[11px] text-[#8b96a8]">時長</small>
+                          <strong className="text-[15px] font-bold text-[#f3f6fb]">{fmtDur(wo.durationMin)}</strong>
+                        </div>
+                        <div className="border-l border-white/16 pl-[10px]">
+                          <small className="block text-[11px] text-[#8b96a8]">距離</small>
+                          <strong className="text-[15px] font-bold text-[#f3f6fb]">{wo.distKm} km</strong>
+                        </div>
+                        <div className="border-l border-white/16 pl-[10px]">
+                          <small className="block text-[11px] text-[#8b96a8]">目標配速</small>
+                          <strong className="text-[15px] font-bold text-[#f3f6fb]">{wo.pace || '--'}/km</strong>
+                        </div>
+                      </div>
+
+                      {wo.realActivity ? (
+                        <div className="inline-flex items-center gap-1 mt-[10px] px-[10px] py-1 rounded-full bg-[rgba(34,197,94,0.14)] text-[#86efac] text-[11px] font-bold tabular-nums">
+                          ✓ 已連結實跑 {wo.realActivity.distKm} km
+                        </div>
+                      ) : wo.completed ? (
+                        <div className="inline-flex items-center gap-1 mt-[10px] px-[10px] py-1 rounded-full bg-[rgba(245,158,11,0.16)] text-[#fcd34d] text-[11px] font-bold">
+                          手動完成（待連結活動）
+                        </div>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
 
               {/* Bottom subtle utility row */}
               <div className="flex items-center justify-between gap-2 pt-4 px-1 text-[12px] text-[#8b96a8]">
-                {!isFutureLocked ? (
-                  <button
-                    type="button"
-                    onClick={() => openSingleWeekPreview(selIdx)}
-                    className="hover:text-white transition font-semibold"
-                  >
-                    預覽本週明細
-                  </button>
-                ) : (
-                  <span className="text-[11px] text-[#5d6778]">週日 18:00 自動結算釋出</span>
-                )}
+                <button
+                  type="button"
+                  onClick={() => openSingleWeekPreview(selIdx)}
+                  className="hover:text-white transition font-semibold"
+                >
+                  預覽本週明細
+                </button>
                 <div className="flex items-center gap-3">
                   {isCurrentWeek ? (
                     <button

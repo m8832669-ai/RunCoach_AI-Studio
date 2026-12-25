@@ -78,9 +78,6 @@ function AppShell() {
               <span className="text-[18px] font-extrabold tracking-[0.4px] text-[#f3f6fb] whitespace-nowrap">
                 RunCoach
               </span>
-              <span className="text-[10px] font-bold text-[#22c55e] bg-[rgba(34,197,94,0.14)] px-[6px] py-[2px] rounded-[6px] border border-[rgba(34,197,94,0.55)] whitespace-nowrap shrink-0">
-                v15.3.2
-              </span>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
